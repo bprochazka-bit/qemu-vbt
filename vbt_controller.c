@@ -67,12 +67,7 @@ static uint64_t now_ms(void)
 
 static bool parse_addr(const char *s, uint8_t *out)
 {
-    unsigned m[6];
-    if (sscanf(s, "%x:%x:%x:%x:%x:%x",
-               &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6)
-        return false;
-    for (int i = 0; i < 6; i++) out[i] = (uint8_t)m[i];
-    return true;
+    return vbt_addr_parse(s, out);     /* as written -> wire order */
 }
 
 /* ---- vbt_ll callbacks ---- */
@@ -243,14 +238,7 @@ int main(int argc, char **argv)
 
     if (!bdaddr_set) {
         /* Derive a stable locally-administered address from the node id. */
-        uint32_t h = 0x811c9dc5u;
-        for (const char *p = x.node_id; *p; p++) h = (h ^ (uint8_t)*p) * 0x01000193u;
-        bdaddr[0] = 0x02;               /* locally administered, unicast */
-        bdaddr[1] = 0xbe;
-        bdaddr[2] = (uint8_t)(h >> 24);
-        bdaddr[3] = (uint8_t)(h >> 16);
-        bdaddr[4] = (uint8_t)(h >> 8);
-        bdaddr[5] = (uint8_t)h;
+        vbt_addr_derive(x.node_id, bdaddr);
     }
 
     signal(SIGINT, on_signal);
@@ -275,9 +263,9 @@ int main(int argc, char **argv)
                 strerror(errno));
         return 1;
     }
-    fprintf(stderr, "vbt-controller: created vhci controller "
-            "%02x:%02x:%02x:%02x:%02x:%02x\n",
-            bdaddr[0], bdaddr[1], bdaddr[2], bdaddr[3], bdaddr[4], bdaddr[5]);
+    char astr[24];
+    vbt_addr_format(astr, sizeof(astr), bdaddr);
+    fprintf(stderr, "vbt-controller: created vhci controller %s\n", astr);
 
     if (!connect_medium(&x))
         fprintf(stderr, "vbt-controller: medium %s not up yet, retrying...\n",

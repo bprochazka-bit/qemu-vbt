@@ -227,22 +227,13 @@ static bool addr_is_zero(const uint8_t *a)
 
 static void fmt_addr(char *out, size_t n, const uint8_t *a)
 {
-    snprintf(out, n, "%02x:%02x:%02x:%02x:%02x:%02x",
-             a[0], a[1], a[2], a[3], a[4], a[5]);
+    vbt_addr_format(out, n, a);
 }
 
-/* Parse "aa:bb:cc:dd:ee:ff" into 6 bytes. Returns true on success. */
+/* Parse "aa:bb:cc:dd:ee:ff" (as written) into wire order. */
 static bool parse_addr(const char *s, uint8_t *out)
 {
-    unsigned m[6];
-    if (sscanf(s, "%x:%x:%x:%x:%x:%x",
-               &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6)
-        return false;
-    for (int i = 0; i < 6; i++) {
-        if (m[i] > 0xff) return false;
-        out[i] = (uint8_t)m[i];
-    }
-    return true;
+    return vbt_addr_parse(s, out);
 }
 
 /* Map a BLE channel index to its RF centre frequency in MHz. */
@@ -714,6 +705,14 @@ static void forward_frame(int src_peer, struct vbt_frame_hdr *hdr,
                 deliver_to_peer(i, hdr, pdu, pdu_len, hdr->rssi);
         }
         stat_data_forwarded++;
+        /* LL_TERMINATE_IND (LLID 3 = LL control, opcode 0x02) ends the
+         * connection: drop the route once it has been forwarded. Without
+         * this only a departing node freed its routes, and a long session
+         * of connect/disconnect cycles filled the table (MAX_CONNS). */
+        if (pdu_len >= 3 && (pdu[0] & 0x03) == 0x03 && pdu[2] == 0x02) {
+            c->active = false;
+            stat_conns_closed++;
+        }
         return;
     }
     /* Unknown ll_type (e.g. reserved BR/EDR): ignore for now. */

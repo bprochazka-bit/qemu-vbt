@@ -57,9 +57,11 @@ ATT_HANDLE_VALUE_NTF = 0x1B
 # ATT error codes
 ERR_INVALID_HANDLE, ERR_READ_NOT_PERM, ERR_REQ_NOT_SUPP, ERR_ATTR_NOT_FOUND = \
     0x01, 0x02, 0x06, 0x0A
+ERR_UNSUPP_GROUP_TYPE = 0x10
 
 CID_ATT, CID_SMP = 0x0004, 0x0006
 UUID_PRIMARY_SERVICE = 0x2800
+UUID_SECONDARY_SERVICE = 0x2801
 UUID_CHARACTERISTIC = 0x2803
 
 
@@ -121,8 +123,12 @@ def build_att_response(req: bytes, db: GattDB) -> bytes:
 
     if op == ATT_READ_BY_GROUP_REQ and len(req) >= 7:
         start, end, gtype = struct.unpack('<HHH', req[1:7])
+        # BlueZ also asks for secondary services and abandons discovery on
+        # any error but Attribute Not Found, so "none" must say exactly that.
+        if gtype == UUID_SECONDARY_SERVICE:
+            return err(op, start, ERR_ATTR_NOT_FOUND)
         if gtype != UUID_PRIMARY_SERVICE:
-            return err(op, start, ERR_REQ_NOT_SUPP)
+            return err(op, start, ERR_UNSUPP_GROUP_TYPE)
         entries = []
         for s, e, u in db.services:
             if s >= start and s <= end:
@@ -296,7 +302,8 @@ class SimPeripheral:
                 self.on_data(aa, pdu)
         return True
 
-    def run(self):
+    def run(self) -> bool:
+        """Serve until stopped. False if the medium went away."""
         print(f"sim: peripheral '{self.name}' {mac(self.addr)} "
               f"svc=0x{self.args.uuid:04x} on {self.args.socket} "
               f"(Ctrl-C to stop)", flush=True)
@@ -309,11 +316,12 @@ class SimPeripheral:
                 events = self.sel.select(timeout=0.05)
                 if events:
                     if not self.pump():
-                        break
+                        return False
         except KeyboardInterrupt:
             print('\nsim: stopping', flush=True)
         finally:
             self.sock.close()
+        return True
 
 
 def parse_addr(s):
@@ -397,9 +405,13 @@ def main():
         return
     args = parser.parse_args()
     try:
-        SimPeripheral(args).run()
+        ok = SimPeripheral(args).run()
     except OSError as e:
         print(f"sim: cannot connect to {args.socket}: {e}", file=sys.stderr)
+        sys.exit(1)
+    # A hub restart closes the medium. Exit non-zero so a supervisor that
+    # restarts on failure (Nyxus's nyxus-sim@ units) brings us back.
+    if not ok:
         sys.exit(1)
 
 

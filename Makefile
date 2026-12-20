@@ -78,7 +78,7 @@ uninstall:
 test: vbt-medium test-ll
 	./test-ll
 	python3 tests/harness.py
-	python3 -m unittest -v tests.test_sim_config
+	python3 -m unittest -v tests.test_sim_config tests.test_sim_gatt
 
 clean:
 	rm -f $(USERSPACE_BINS) test-ll

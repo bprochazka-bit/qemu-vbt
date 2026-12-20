@@ -291,6 +291,23 @@ def run():
         h.check('monitors=1' in out, 'STATS reports the monitor')
         mon.close()
 
+        # --- LL_TERMINATE_IND closes the route ---
+        print('[2c] disconnect frees the connection')
+        AA2 = 0xAF9E5678
+        nc.send(make_frame(C, connect_ind_pdu(C, A, AA2)))
+        time.sleep(0.1)
+        h.check(f'0x{AA2:08x}' in h.ctl_cmd('LIST_CONNS'),
+                'a second connection is routed')
+        na.recv_msgs(); nc.recv_msgs()
+        # LLID 3 (LL control), length 2, LL_TERMINATE_IND (0x02), reason 0x13
+        nc.send(make_frame(C, bytes([0x03, 0x02, 0x02, 0x13]), ll_type=LL_DATA,
+                           access_addr=AA2, channel=5))
+        ma = na.recv_msgs()
+        h.check(count_data(ma, AA2) >= 1, 'the peer still receives LL_TERMINATE_IND')
+        out = h.ctl_cmd('LIST_CONNS')
+        h.check(f'0x{AA2:08x}' not in out and f'0x{AA:08x}' in out,
+                'LL_TERMINATE_IND removes only its own connection')
+
         # --- Propagation: per-link loss=1.0 blocks discovery ---
         print('[3] propagation model')
         h.ctl_cmd('SET_LOSS peri-a scan-b 1.0')

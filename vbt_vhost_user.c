@@ -456,11 +456,7 @@ static void serve_connection(int conn_fd)
 
 static void derive_bdaddr(void)
 {
-    uint32_t h = 0x811c9dc5u;
-    for (const char *p = g.node_id; *p; p++) h = (h ^ (uint8_t)*p) * 0x01000193u;
-    g.bdaddr[0] = 0x02; g.bdaddr[1] = 0xbe;
-    g.bdaddr[2] = (uint8_t)(h >> 24); g.bdaddr[3] = (uint8_t)(h >> 16);
-    g.bdaddr[4] = (uint8_t)(h >> 8);  g.bdaddr[5] = (uint8_t)h;
+    vbt_addr_derive(g.node_id, g.bdaddr);
 }
 
 static void usage(const char *p)
@@ -503,12 +499,9 @@ int main(int argc, char **argv)
         case 'm': snprintf(g.medium_path, sizeof(g.medium_path), "%s", optarg); break;
         case 'n': snprintf(g.node_id, sizeof(g.node_id), "%s", optarg); break;
         case 'b': {
-            unsigned m[6];
-            if (sscanf(optarg, "%x:%x:%x:%x:%x:%x",
-                       &m[0],&m[1],&m[2],&m[3],&m[4],&m[5]) != 6) {
+            if (!vbt_addr_parse(optarg, g.bdaddr)) {
                 fprintf(stderr, "bad --bdaddr\n"); return 2;
             }
-            for (int i = 0; i < 6; i++) g.bdaddr[i] = (uint8_t)m[i];
             bdaddr_set = true;
             break;
         }
@@ -539,10 +532,10 @@ int main(int argc, char **argv)
         perror("bind"); return 1;
     }
     if (listen(g.listen_fd, 1) < 0) { perror("listen"); return 1; }
-    fprintf(stderr, "vbt-vhost: listening on %s "
-            "(bdaddr %02x:%02x:%02x:%02x:%02x:%02x)\n",
-            sock_path, g.bdaddr[0], g.bdaddr[1], g.bdaddr[2],
-            g.bdaddr[3], g.bdaddr[4], g.bdaddr[5]);
+    char astr[24];
+    vbt_addr_format(astr, sizeof(astr), g.bdaddr);
+    fprintf(stderr, "vbt-vhost: listening on %s (bdaddr %s)\n",
+            sock_path, astr);
 
     connect_medium();
 

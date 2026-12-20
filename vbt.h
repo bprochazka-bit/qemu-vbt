@@ -223,4 +223,52 @@ struct vbt_frame_hdr {
  * stream socket: 4 (length prefix) + max message. */
 #define VBT_RXBUF_SIZE           (4 + VBT_HDR_SIZE + VBT_MAX_PDU_SIZE)
 
+#ifndef __KERNEL__
+/* ================================================================
+ *  Device addresses
+ *
+ *  Every 6-byte address in this project (the wire header's tx_addr, the
+ *  PDUs, the controller core's public address) is stored as Bluetooth
+ *  sends it over HCI and the air: least-significant byte first. People
+ *  write addresses most-significant first ("52:54:00:c6:b3:74"), so text
+ *  goes through these two helpers in both directions.
+ * ================================================================ */
+#include <stdbool.h>
+#include <stdio.h>
+
+/* Parse "aa:bb:cc:dd:ee:ff" (as written) into wire order. */
+static inline bool vbt_addr_parse(const char *s, uint8_t out[6])
+{
+    unsigned m[6];
+    char tail;
+    if (!s || sscanf(s, "%x:%x:%x:%x:%x:%x%c",
+                     &m[0], &m[1], &m[2], &m[3], &m[4], &m[5], &tail) != 6)
+        return false;
+    for (int i = 0; i < 6; i++) {
+        if (m[i] > 0xff) return false;
+        out[5 - i] = (uint8_t)m[i];
+    }
+    return true;
+}
+
+/* Format a wire-order address as written ("aa:bb:cc:dd:ee:ff"). */
+static inline void vbt_addr_format(char *out, size_t n, const uint8_t a[6])
+{
+    snprintf(out, n, "%02x:%02x:%02x:%02x:%02x:%02x",
+             a[5], a[4], a[3], a[2], a[1], a[0]);
+}
+
+/* A stable locally-administered address derived from a node id, so it
+ * reads 02:be:xx:xx:xx:xx (FNV-1a of the id). */
+static inline void vbt_addr_derive(const char *node_id, uint8_t out[6])
+{
+    uint32_t h = 0x811c9dc5u;
+    for (const char *p = node_id; *p; p++)
+        h = (h ^ (uint8_t)*p) * 0x01000193u;
+    out[5] = 0x02; out[4] = 0xbe;
+    out[3] = (uint8_t)(h >> 24); out[2] = (uint8_t)(h >> 16);
+    out[1] = (uint8_t)(h >> 8);  out[0] = (uint8_t)h;
+}
+#endif /* !__KERNEL__ */
+
 #endif /* VBT_H */

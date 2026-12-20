@@ -105,8 +105,31 @@ static void acl(struct core *c, uint16_t handle, const uint8_t *l2, uint16_t n)
     vbt_ll_hci_from_host(c->ll, buf, 5 + n);
 }
 
+/* Addresses are written MSB-first but carried LSB-first (HCI, air). */
+static void test_addr_text(void)
+{
+    uint8_t a[6], d[6];
+    char t[24];
+    static const uint8_t wire[6] = { 0x74, 0xb3, 0xc6, 0x00, 0x54, 0x52 };
+    check(vbt_addr_parse("52:54:00:c6:b3:74", a) && memcmp(a, wire, 6) == 0,
+          "address text parses into wire (LSB-first) order");
+    vbt_addr_format(t, sizeof(t), a);
+    check(strcmp(t, "52:54:00:c6:b3:74") == 0,
+          "wire-order address formats back as written");
+    check(!vbt_addr_parse("52:54:00:c6:b3", a) &&
+          !vbt_addr_parse("52:54:00:c6:b3:174", a) &&
+          !vbt_addr_parse("52:54:00:c6:b3:74x", a),
+          "malformed address text is rejected");
+    vbt_addr_derive("vbt-vm", d);
+    vbt_addr_format(t, sizeof(t), d);
+    check(strncmp(t, "02:be:", 6) == 0,
+          "derived address reads 02:be:..");
+}
+
 int main(void)
 {
+    test_addr_text();
+
     uint8_t addr_p[6] = { 0xAA, 0, 0, 0, 0, 0x01 };
     uint8_t addr_c[6] = { 0xAA, 0, 0, 0, 0, 0x02 };
 

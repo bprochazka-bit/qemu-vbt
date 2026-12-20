@@ -366,19 +366,14 @@ static void virtio_bt_reset(VirtIODevice *vdev)
 
 static void virtio_bt_parse_bdaddr(VirtIOBT *s)
 {
-    unsigned m[6];
-    if (s->bdaddr_str && sscanf(s->bdaddr_str, "%x:%x:%x:%x:%x:%x",
-                                &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) == 6) {
-        for (int i = 0; i < 6; i++) s->bdaddr[i] = (uint8_t)m[i];
+    /* bdaddr= is written most-significant byte first; the controller core
+     * wants wire (LSB-first) order. */
+    if (vbt_addr_parse(s->bdaddr_str, s->bdaddr)) {
         return;
     }
     /* Derive a stable locally-administered address from node_id. */
-    const char *nid = (s->node_id && s->node_id[0]) ? s->node_id : "vbt-vm";
-    uint32_t h = 0x811c9dc5u;
-    for (const char *p = nid; *p; p++) h = (h ^ (uint8_t)*p) * 0x01000193u;
-    s->bdaddr[0] = 0x02; s->bdaddr[1] = 0xbe;
-    s->bdaddr[2] = (uint8_t)(h >> 24); s->bdaddr[3] = (uint8_t)(h >> 16);
-    s->bdaddr[4] = (uint8_t)(h >> 8);  s->bdaddr[5] = (uint8_t)h;
+    vbt_addr_derive((s->node_id && s->node_id[0]) ? s->node_id : "vbt-vm",
+                    s->bdaddr);
 }
 
 static void virtio_bt_device_realize(DeviceState *dev, Error **errp)
@@ -420,10 +415,9 @@ static void virtio_bt_device_realize(DeviceState *dev, Error **errp)
         virtio_bt_schedule_reconnect(s);
     }
 
-    qemu_log_mask(LOG_GUEST_ERROR,
-                  "virtio-bt: realized bdaddr %02x:%02x:%02x:%02x:%02x:%02x\n",
-                  s->bdaddr[0], s->bdaddr[1], s->bdaddr[2],
-                  s->bdaddr[3], s->bdaddr[4], s->bdaddr[5]);
+    char astr[24];
+    vbt_addr_format(astr, sizeof(astr), s->bdaddr);
+    qemu_log_mask(LOG_GUEST_ERROR, "virtio-bt: realized bdaddr %s\n", astr);
 }
 
 static void virtio_bt_device_unrealize(DeviceState *dev)

@@ -155,6 +155,12 @@ external process implement a virtio device. `vbt-vhost-user` is that
 backend — it wraps the same controller core and bridges to the medium, so
 a guest gets a native `virtio_bt` controller with an **unmodified** QEMU:
 
+> **QEMU 10 and later:** the generic device was renamed
+> `vhost-user-test-device-pci` and is only built with
+> `CONFIG_VHOST_USER_TEST` (off by default). Debian 13's QEMU 10.0 and
+> the qemu-vwifi build don't have it (`qemu-system-x86_64 -device help |
+> grep vhost-user`), so on those use the in-tree `virtio-bluetooth-pci`.
+
 ```bash
 # start the backend (it listens; QEMU connects to it)
 ./vbt-vhost-user --socket /tmp/vbt-vhost.sock --medium /tmp/vbt.sock \
@@ -329,6 +335,18 @@ fan-out once a topology is laid out.
   `tests/harness.py`.
 * See [`src/README.md`](src/README.md) for the QEMU device's build and
   verification status.
+* **End to end (2026-12-20, Nyxus, QEMU 11.0-rc2 + `virtio-bluetooth-pci`):**
+  two Debian 13 guests on one medium, stock BlueZ 5.82. Discovery,
+  connect, GATT discovery and reads, LE Secure Connections pairing with
+  numeric comparison (both sides showed the same passkey), bonding, link
+  encryption, and reads of BlueZ's encrypt-/secure-only test
+  characteristics; also a guest against `sim_peripheral.py`. Debian's
+  kernel ships without `CONFIG_BT_VIRTIO`: build the module with `dkms/`
+  (or `make -C /lib/modules/$(uname -r)/build M=$PWD` on a host with the
+  same kernel and copy the `.ko` in).
+* Addresses are carried LSB-first, as on HCI and the air; text forms
+  (`bdaddr=`, `--bdaddr`, `--addr`, the hub's control commands and logs)
+  are written MSB-first like every Bluetooth tool shows them.
 
 ## Limitations
 
