@@ -512,8 +512,15 @@ int main(int argc, char **argv)
     if (!sock_path || g.medium_path[0] == '\0') { usage(argv[0]); return 2; }
     if (!bdaddr_set) derive_bdaddr();
 
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
+    /* sigaction without SA_RESTART: glibc's signal() restarts accept(),
+     * so a SIGTERM while no QEMU is connected was never seen and systemd
+     * had to SIGKILL us after its stop timeout. */
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
     struct vbt_ll_ops ops = { cb_hci_to_host, cb_pdu_to_medium, &g };
