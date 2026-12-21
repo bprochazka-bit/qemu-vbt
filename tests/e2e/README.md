@@ -50,10 +50,20 @@ powershell -ExecutionPolicy Bypass -File win-central.ps1 -Peer 52:54:00:5E:63:74
 ```
 
 It lists nearby LE devices, connects, discovers GATT and reads every
-readable characteristic, then prints `RESULT OK`. Windows pairs only from
-an interactive session. Run through the guest agent (as SYSTEM), the
-pairing step reports `Failed` and the encrypted characteristics return
-`ProtocolError`, which is expected. To check whether the adapter is up,
+readable characteristic, then prints `RESULT OK`. Its pairing step uses
+the basic `PairAsync`, which Windows refuses at once outside a packaged
+app: it reports `Failed`, and the encrypted characteristics return
+`ProtocolError`. `-NoPair` skips that step.
+
+To pair, use `win-pair.ps1` in a logged-in user's session (a scheduled
+task with `/IT`, as its header shows). It pairs through custom pairing
+with a handler that accepts, compiled with `csc`, which is what Settings
+does. Then it lists the devices Windows created and reads one typed line.
+With `vbt-sim-bumble --profile keyboard --type-text 'hello\n'` on the
+medium, Windows 10 pairs Just Works, installs `HID Keyboard Device` with
+its in-box drivers, and the typed text arrives in that console. A
+throwaway guest can log in automatically: set the Winlogon
+`AutoAdminLogon`, `DefaultUserName` and `DefaultPassword` values. To check whether the adapter is up,
 look in Device Manager under Bluetooth, or at the BTHUSB entries in the
 System event log, which name what Windows didn't like. `hci_log=` on the
 device gives the HCI side.
