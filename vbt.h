@@ -125,6 +125,8 @@ typedef __s8 int8_t;
 #define VBT_LMP_ENC_RSP          0x08  /* status on */
 #define VBT_LMP_ROLE             0x09  /* receiver's new role */
 #define VBT_LMP_MODE             0x0A  /* mode interval[2] */
+#define VBT_LMP_AUTH_DONE        0x0B  /* status: verdict on a challenge */
+#define VBT_LMP_ALIVE            0x0C  /* (empty) keeps an idle link up */
 
 /* ================================================================
  *  BLE PHY identifiers (medium header phy field)

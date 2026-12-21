@@ -47,10 +47,13 @@ static void on_hci(void *ctx, const uint8_t *pkt, size_t len)
     }
 }
 
+static int g_medium_down;      /* drop every frame (a vanished peer) */
+
 static void on_pdu(void *ctx, const struct vbt_frame_hdr *hdr,
                    const uint8_t *pdu, size_t pdu_len)
 {
     struct core *c = ctx;
+    if (g_medium_down) return;
     /* 2-node medium: deliver straight to the peer. */
     vbt_ll_pdu_from_medium(c->peer->ll, hdr, pdu, pdu_len);
 }
@@ -562,6 +565,29 @@ static void test_classic(void)
     vbt_ll_tick(A.ll, 32000);
     r = find_evt(&A, 0x03, -1, &pl);
     check(r && r[0] == 0x04, "... and the pager gets Page Timeout");
+
+    /* Supervision: keepalives hold an idle link; silence ends it. */
+    cmd(&B, 0x0C1A, (const uint8_t[]){ 3 }, 1);
+    check(classic_connect(&A, &B, b_addr, &ha, &hb), "connect for the supervision test");
+    clear_evts(&A); clear_evts(&B);
+    uint64_t t = 40000;
+    for (; t <= 70000; t += 250) { vbt_ll_tick(A.ll, t); vbt_ll_tick(B.ll, t); }
+    check(!find_evt(&A, 0x05, -1, &pl) && !find_evt(&B, 0x05, -1, &pl),
+          "an idle link stays up for 30 s (keepalives)");
+    g_medium_down = 1;
+    for (; t <= 70000 + 19000; t += 250) { vbt_ll_tick(A.ll, t); vbt_ll_tick(B.ll, t); }
+    check(!find_evt(&A, 0x05, -1, &pl), "... and survives 19 s of silence");
+    for (; t <= 70000 + 21000; t += 250) { vbt_ll_tick(A.ll, t); vbt_ll_tick(B.ll, t); }
+    r = find_evt(&A, 0x05, -1, &pl);
+    rb = find_evt(&B, 0x05, -1, &pl);
+    check(r && rb && r[3] == 0x08 && rb[3] == 0x08,
+          "no frames for the 20 s supervision timeout: Connection Timeout on both");
+    g_medium_down = 0;
+    check(classic_connect(&A, &B, b_addr, &ha, &hb), "connect again");
+    clear_evts(&B);
+    vbt_ll_power_off(A.ll);
+    r = find_evt(&B, 0x05, -1, &pl);
+    check(r && r[3] == 0x15, "the PC's radio goes off: the speaker hears Power Off");
 
     /* An LE-only controller ignores Classic traffic. */
     vbt_ll_set_bredr(B.ll, false);

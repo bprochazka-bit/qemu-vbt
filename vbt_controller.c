@@ -458,6 +458,8 @@ run:
         }
     }
 
+    if (x.ll && x.medium_fd >= 0)
+        vbt_ll_power_off(x.ll);      /* peers hear our Classic links end */
     fprintf(stderr, "vbt-controller: shutting down "
             "(hci in=%llu out=%llu, medium tx=%llu rx=%llu)\n",
             (unsigned long long)x.hci_in, (unsigned long long)x.hci_out,

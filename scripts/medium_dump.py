@@ -46,7 +46,7 @@ BR_TYPES = {1: "INQUIRY", 2: "INQUIRY_RSP", 3: "PAGE", 4: "PAGE_RSP",
             5: "NAME_REQ", 6: "NAME_RSP", 7: "DETACH", 8: "ACL", 9: "LMP"}
 BR_LMP = {1: "au_rand", 2: "sres", 3: "not_accepted", 4: "pair", 5: "pair_rsp",
           6: "confirm", 7: "enc", 8: "enc_rsp", 9: "role", 10: "mode",
-          11: "auth_done"}
+          11: "auth_done", 12: "alive"}
 
 ADV_PDU = {
     0x00: "ADV_IND", 0x01: "ADV_DIRECT_IND", 0x02: "ADV_NONCONN_IND",

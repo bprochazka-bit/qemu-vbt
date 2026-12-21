@@ -277,6 +277,7 @@ class Sim:
         handle = 0x00010001
         self.dev.sdp_service_records = {handle: make_audio_sink_service_sdp_records(handle)}
         self.audio = {"packets": 0, "bytes": 0, "frames": 0, "since": None}
+        self.audio_out = open(self.a.audio_out, "ab", buffering=0) if self.a.audio_out else None
 
         def on_rtp(packet):
             a = self.audio
@@ -287,6 +288,8 @@ class Sim:
             a["bytes"] += len(packet.payload)
             if packet.payload:
                 a["frames"] += packet.payload[0] & 0x0F   # SBC frames in this packet
+                if self.audio_out:                        # the frames, without
+                    self.audio_out.write(packet.payload[1:])  # the media header
 
         def on_avdtp(server):
             log("A2DP: signalling channel open")
@@ -298,6 +301,27 @@ class Sim:
             sink.on("close", lambda: log("A2DP: close"))
         self.avdtp = Listener.for_device(self.dev, version=(1, 3))
         self.avdtp.on("connection", on_avdtp)
+
+    async def reconnect(self):
+        """Page the source we were last paired with, as a speaker does when
+        it is switched on; the source then opens A2DP itself."""
+        from bumble.core import PhysicalTransport
+        bonds = [a for a, k in await self.dev.keystore.get_all()
+                 if getattr(k, "link_key", None)]
+        if not bonds:
+            return
+        addr = bonds[-1]
+        for attempt in range(1, 4):
+            try:
+                conn = await self.dev.connect(addr, transport=PhysicalTransport.BR_EDR,
+                                              timeout=10)
+                await conn.authenticate()
+                await conn.encrypt()
+                log("reconnected to", addr)
+                return
+            except Exception as e:             # out of range, or forgot us
+                log(f"reconnect to {addr} (try {attempt}) failed: {e}")
+                await asyncio.sleep(5)
 
     async def audio_report(self):
         """Log what is being played, every 10 s while audio flows."""
@@ -447,6 +471,8 @@ async def run(args):
                                       gap_service_enabled=False)
             if classic:
                 cfg.class_of_device = CLASSIC_COD[args.profile]
+            if args.keystore:
+                cfg.keystore = f"JsonKeyStore:{args.keystore}"
             dev = Device.from_config_with_hci(cfg, t.source, t.sink)
             dev.add_service(GenericAccessService(args.name, PROFILES[args.profile][1]))
             sim = Sim(args, dev)
@@ -486,6 +512,8 @@ async def run(args):
                 tasks.append(asyncio.create_task(sim.jiggler()))
             if classic:
                 tasks.append(asyncio.create_task(sim.audio_report()))
+                if args.keystore and not args.no_reconnect:
+                    tasks.append(asyncio.create_task(sim.reconnect()))
 
             stop = asyncio.Event()
             signalled = []
@@ -546,6 +574,16 @@ def build_parser():
     ap.add_argument("--type-every", type=float, default=60.0,
                     help="keyboard: seconds between typing --type-text")
     ap.add_argument("--jiggle", action="store_true", help="mouse: move the pointer now and then")
+    ap.add_argument("--keystore", metavar="FILE",
+                    help="keep bonds (link keys) in FILE so they survive restarts "
+                         "(default: in memory; a restarted device has forgotten "
+                         "its pairings, as a reset one would)")
+    ap.add_argument("--no-reconnect", action="store_true",
+                    help="speaker / headphones: don't reconnect to the last paired "
+                         "source on start (with --keystore they do, like real ones)")
+    ap.add_argument("--audio-out", metavar="FILE",
+                    help="speaker / headphones: append the SBC audio played to FILE "
+                         "(plays in VLC / ffmpeg)")
     ap.add_argument("--le-only", action="store_true",
                     help="speaker / headphones: LE only, no Classic (A2DP) side")
     ap.add_argument("--adv-interval", type=float, default=200.0,

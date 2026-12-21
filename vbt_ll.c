@@ -193,6 +193,7 @@ struct ll_conn {
     uint8_t     au_rand[16];
     bool        local_done, local_ok, peer_done, peer_ok;
     uint32_t    local_val, peer_val;
+    uint64_t    last_rx_ms, last_tx_ms;     /* supervision */
 };
 
 struct vbt_ll {
@@ -802,7 +803,11 @@ enum {
     SEC_USER,           /* confirm / passkey / PIN from both hosts */
 };
 enum { PAIR_NC = 0, PAIR_PASSKEY, PAIR_LEGACY };
-#define VBT_LMP_AUTH_DONE 0x0B   /* status: verdict on a challenge */
+
+/* Supervision: an idle link sends a keepalive this often, and a link that
+ * hears nothing for its supervision timeout ends (Connection Timeout), so
+ * a peer that vanished (VM killed, hub restarted) doesn't leave it open. */
+#define BR_ALIVE_MS                   1000
 
 static const uint8_t ZERO6[6];
 
@@ -1003,6 +1008,7 @@ static void br_lmp(struct vbt_ll *ll, struct ll_conn *c, uint8_t op,
     b[0] = op;
     if (n) memcpy(b + 1, p, n);
     br_send(ll, VBT_BR_LMP, c->peer_addr, c->access_addr, b, 1 + n);
+    c->last_tx_ms = ll->now_ms;
 }
 
 /* The Classic link to addr (and with this link id, unless 0). */
@@ -1040,6 +1046,7 @@ static struct ll_conn *br_link_up(struct vbt_ll *ll, const uint8_t *addr,
     c->pkt_type = 0xcc18;
     c->lsto = 0x7d00;                  /* 20 s */
     c->flush_to = 0;
+    c->last_rx_ms = c->last_tx_ms = ll->now_ms;
     return c;
 }
 
@@ -1529,6 +1536,7 @@ static void br_rx(struct vbt_ll *ll, const struct vbt_frame_hdr *hdr,
     case VBT_BR_ACL: {
         struct ll_conn *c = br_conn(ll, src, link);
         if (!c || qn < 1) return;
+        c->last_rx_ms = ll->now_ms;
         uint16_t dl = (uint16_t)(qn - 1);
         uint8_t p[5 + BR_ACL_CHUNK];
         if (dl > BR_ACL_CHUNK) return;
@@ -1542,7 +1550,9 @@ static void br_rx(struct vbt_ll *ll, const struct vbt_frame_hdr *hdr,
     }
     case VBT_BR_LMP: {
         struct ll_conn *c = br_conn(ll, src, link);
-        if (c) br_lmp_rx(ll, c, q, qn);
+        if (!c) break;
+        c->last_rx_ms = ll->now_ms;
+        br_lmp_rx(ll, c, q, qn);
         break;
     }
     default:
@@ -1565,6 +1575,7 @@ static void br_acl_tx(struct vbt_ll *ll, struct ll_conn *c, uint8_t pb,
         d += k;
         n = (uint16_t)(n - k);
     } while (n);
+    c->last_tx_ms = ll->now_ms;
 }
 
 /* Hang up every Classic link, as a controller powering off would. */
@@ -1596,6 +1607,18 @@ static void bredr_tick(struct vbt_ll *ll)
     for (int i = 0; i < BR_INCOMING; i++)
         if (b->incoming[i].active && ll->now_ms >= b->incoming[i].due_ms)
             br_page_answer(ll, i, HCI_ACCEPT_TIMEOUT, 0);
+    for (int i = 0; i < VBT_LL_MAX_CONN; i++) {
+        struct ll_conn *c = &ll->conns[i];
+        if (!c->active || !c->br) continue;
+        uint64_t lsto_ms = (uint64_t)c->lsto * 5u / 8u;   /* 0: never */
+        if (lsto_ms && ll->now_ms > c->last_rx_ms + lsto_ms) {
+            c->active = false;
+            evt_disconn_complete(ll, c->handle, HCI_CONN_TIMEOUT);
+            continue;
+        }
+        if (ll->now_ms >= c->last_tx_ms + BR_ALIVE_MS)
+            br_lmp(ll, c, VBT_LMP_ALIVE, NULL, 0);
+    }
 }
 
 /* Return a 1- or 2-byte setting: [status, value...]. */
@@ -2644,6 +2667,13 @@ void vbt_ll_pdu_from_medium(struct vbt_ll *ll, const struct vbt_frame_hdr *hdr,
 }
 
 void vbt_ll_set_bredr(struct vbt_ll *ll, bool on) { ll->bredr = on; }
+
+void vbt_ll_power_off(struct vbt_ll *ll)
+{
+    br_drop_all(ll, HCI_POWER_OFF);
+    for (int i = 0; i < VBT_LL_MAX_CONN; i++)
+        if (ll->conns[i].br) ll->conns[i].active = false;
+}
 
 void vbt_ll_tick(struct vbt_ll *ll, uint64_t now_ms)
 {

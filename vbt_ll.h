@@ -70,6 +70,10 @@ void vbt_ll_tick(struct vbt_ll *ll, uint64_t now_ms);
  * Set before the host's first command. */
 void vbt_ll_set_bredr(struct vbt_ll *ll, bool on);
 
+/* The radio goes off (the process or VM is going away): Classic peers
+ * hear their links end, reason "power off", as from a real device. */
+void vbt_ll_power_off(struct vbt_ll *ll);
+
 /* The controller's current public address (for logging/registration). */
 const uint8_t *vbt_ll_bdaddr(const struct vbt_ll *ll);
 
