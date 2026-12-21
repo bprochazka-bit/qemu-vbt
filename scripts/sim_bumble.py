@@ -45,8 +45,8 @@ PROFILES = {
     "thermometer":    ("Thermo Sensor",  0x0543, "temperature/humidity sensor: GATT + BTHome broadcasts"),
     "door-sensor":    ("Door Sensor",    0x0548, "door contact: opens/closes, broadcast as BTHome"),
     "motion-sensor":  ("Motion Sensor",  0x0541, "PIR motion: detections broadcast as BTHome"),
-    "speaker":        ("BT Speaker",     0x0841, "speaker: Classic A2DP audio sink; LE volume control, battery"),
-    "headphones":     ("BT Headphones",  0x0943, "headphones: Classic A2DP audio sink; LE battery"),
+    "speaker":        ("BT Speaker",     0x0841, "loudspeaker: Classic A2DP audio sink; LE volume control, battery"),
+    "headphones":     ("BT Headphones",  0x0943, "stereo headphones: Classic A2DP audio sink; LE battery"),
 }
 
 # Profiles that are also Classic (BR/EDR) devices: Class of Device, from
@@ -576,8 +576,9 @@ def build_parser():
     ap.add_argument("--jiggle", action="store_true", help="mouse: move the pointer now and then")
     ap.add_argument("--keystore", metavar="FILE",
                     help="keep bonds (link keys) in FILE so they survive restarts "
-                         "(default: in memory; a restarted device has forgotten "
-                         "its pairings, as a reset one would)")
+                         "(default: $STATE_DIRECTORY/bt-keys.json under systemd, "
+                         "else in memory: a restarted device has forgotten its "
+                         "pairings, as a reset one would)")
     ap.add_argument("--no-reconnect", action="store_true",
                     help="speaker / headphones: don't reconnect to the last paired "
                          "source on start (with --keystore they do, like real ones)")
@@ -635,6 +636,13 @@ def main():
         return 0
     args = parser.parse_args()
     args.name = args.name or PROFILES[args.profile][0]
+    # Under systemd with StateDirectory= (Nyxus' nyxus-sim@ units), bonds
+    # live in the unit's state directory unless --keystore says otherwise.
+    state = os.environ.get("STATE_DIRECTORY", "").split(":")[0]
+    if not args.keystore and state:
+        args.keystore = os.path.join(state, "bt-keys.json")
+    if args.keystore:
+        os.makedirs(os.path.dirname(os.path.abspath(args.keystore)), exist_ok=True)
     if shutil.which(args.controller) is None and not os.path.exists(args.controller):
         log(f"cannot find {args.controller}")
         return 1
