@@ -51,7 +51,7 @@ understand L2CAP, ATT, or SMP.
 | `vbt.h` | Shared wire-protocol header (device + hub + controller) |
 | `vbt_medium.c` → `vbt-medium` | Userspace medium hub: fans out advertising PDUs, routes connection data point-to-point (CONNECT_IND snoop), models path loss |
 | `vbt_ll.c` / `vbt_ll.h` | Portable BLE controller core: HCI LE command engine + Link-Layer state machine, transport-agnostic |
-| `vbt_controller.c` → `vbt-controller` | Host bridge: attaches the controller core to Linux `hci_vhci` (`/dev/vhci`) ↔ medium. Runnable on the host and inside VMs |
+| `vbt_controller.c` → `vbt-controller` | Host bridge: attaches the controller core to Linux `hci_vhci` (`/dev/vhci`) ↔ medium, or (`--h4-listen`) serves it as H4 on a unix socket for a userspace host such as Bumble. Runnable on the host and inside VMs |
 | `vbt_vhost_user.c` → `vbt-vhost-user` | vhost-user backend: attaches the same core to **unmodified** QEMU via `vhost-user-device-pci` — no QEMU rebuild |
 | `src/` | QEMU `virtio-bluetooth-pci` device model (integrate + build into a QEMU tree) |
 | `tests/harness.py` | Userspace regression harness for the hub |
@@ -254,6 +254,22 @@ sudo modprobe hci_vhci
 sudo ./vbt-controller /tmp/vbt.sock --node-id host-a
 # BlueZ now shows a new hciN; use bluetoothctl as usual
 ```
+
+### 2c. Attach a userspace host stack (H4 socket, e.g. Bumble)
+
+`--h4-listen` serves the same controller as an H4 byte stream on a unix
+socket instead of `/dev/vhci`. It needs no root and no kernel module, so a
+Python host stack can play a device on the medium. One host connects at a
+time; when it disconnects, the controller resets for the next one.
+
+```bash
+./vbt-controller /tmp/vbt.sock --node-id watch --h4-listen /tmp/watch.h4
+python3 -c 'import asyncio; from bumble.transport import open_transport; ...'
+#   open_transport("unix:/tmp/watch.h4")  ->  Device.with_hci(...)
+```
+
+`--bredr` gives the controller the dual-mode (BR/EDR + LE) feature set.
+`packaging/bumble/` builds the pinned python3-bumble .deb for Debian 13.
 
 ### 3. Discover, pair, use services
 

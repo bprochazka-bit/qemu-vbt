@@ -12,11 +12,19 @@
  * The same vbt_ll core powers the QEMU device model; only this transport
  * glue differs.
  *
+ * With --h4-listen <path> it serves the controller as an H4 byte stream on
+ * a unix socket instead (no /dev/vhci, no root): a userspace host stack
+ * such as Bumble (`unix:<path>` transport) connects and drives it. One
+ * host at a time; when it disconnects the controller is reset and the
+ * next connection gets a fresh one.
+ *
  * Usage:
  *   sudo modprobe hci_vhci
  *   sudo ./vbt-controller /tmp/vbt.sock --node-id host-a
+ *   ./vbt-controller /tmp/vbt.sock --node-id watch --h4-listen /tmp/watch.h4
  */
 
+#define _GNU_SOURCE   /* accept4 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +38,7 @@
 #include <time.h>
 #include <getopt.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <arpa/inet.h>
 
@@ -47,7 +56,11 @@ static volatile sig_atomic_t g_running = 1;
 static void on_signal(int s) { (void)s; g_running = 0; }
 
 struct ctx {
-    int         vhci_fd;
+    int         vhci_fd;            /* the host: /dev/vhci, or the H4 client */
+    int         listen_fd;          /* --h4-listen socket, else -1 */
+    bool        h4;                 /* host side is an H4 byte stream */
+    uint8_t     h4buf[4 + 5 + 65535];
+    uint32_t    h4used;
     int         medium_fd;
     char        medium_path[108];   /* fits sockaddr_un.sun_path */
     char        node_id[64];
@@ -74,10 +87,30 @@ static bool parse_addr(const char *s, uint8_t *out)
 static void cb_hci_to_host(void *c, const uint8_t *pkt, size_t len)
 {
     struct ctx *x = c;
-    ssize_t w = write(x->vhci_fd, pkt, len);
-    if (w < 0 && x->verbose)
-        fprintf(stderr, "vbt-controller: vhci write failed: %s\n",
-                strerror(errno));
+    if (x->vhci_fd < 0) return;         /* H4 mode, no host connected */
+    if (!x->h4) {
+        ssize_t w = write(x->vhci_fd, pkt, len);
+        if (w < 0 && x->verbose)
+            fprintf(stderr, "vbt-controller: vhci write failed: %s\n",
+                    strerror(errno));
+        x->hci_out++;
+        return;
+    }
+    /* A stream: write it all (the host reads promptly; it is local). */
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(x->vhci_fd, pkt + off, len - off);
+        if (n > 0) { off += (size_t)n; continue; }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && errno == EAGAIN) {
+            struct pollfd p = { .fd = x->vhci_fd, .events = POLLOUT };
+            if (poll(&p, 1, 1000) > 0) continue;
+        }
+        fprintf(stderr, "vbt-controller: H4 host write failed, dropping it\n");
+        close(x->vhci_fd);
+        x->vhci_fd = -1;
+        return;
+    }
     x->hci_out++;
 }
 
@@ -188,6 +221,99 @@ static void vhci_readable(struct ctx *x)
     vbt_ll_hci_from_host(x->ll, buf, (size_t)n);
 }
 
+/* ---- H4 over a unix socket (--h4-listen) ---- */
+static int h4_listen(const char *path)
+{
+    struct sockaddr_un a = { .sun_family = AF_UNIX };
+    if (strlen(path) >= sizeof(a.sun_path)) {
+        fprintf(stderr, "vbt-controller: --h4-listen path too long\n");
+        return -1;
+    }
+    snprintf(a.sun_path, sizeof(a.sun_path), "%s", path);
+    int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return -1;
+    unlink(path);                       /* a stale socket from a crash */
+    mode_t old = umask(0117);           /* 0660: owner + group */
+    int r = bind(fd, (struct sockaddr *)&a, sizeof(a));
+    umask(old);
+    if (r < 0 || listen(fd, 1) < 0) {
+        fprintf(stderr, "vbt-controller: listen %s: %s\n", path,
+                strerror(errno));
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* The host went away: forget it, and reset the controller so the next
+ * host finds it idle (no advertising, scanning or links left over). */
+static void h4_drop(struct ctx *x, const char *why)
+{
+    fprintf(stderr, "vbt-controller: H4 host %s\n", why);
+    if (x->vhci_fd >= 0) close(x->vhci_fd);
+    x->vhci_fd = -1;
+    x->h4used = 0;
+    static const uint8_t reset[] = { 0x01, 0x03, 0x0c, 0x00 };
+    vbt_ll_hci_from_host(x->ll, reset, sizeof(reset));
+}
+
+static void h4_accept(struct ctx *x)
+{
+    int fd = accept4(x->listen_fd, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (fd < 0) return;
+    if (x->vhci_fd >= 0) {              /* one host at a time */
+        close(fd);
+        return;
+    }
+    x->vhci_fd = fd;
+    x->h4used = 0;
+    fprintf(stderr, "vbt-controller: H4 host connected\n");
+}
+
+/* Header length (type byte included) and payload length of the H4 packet
+ * at buf, or 0 for "need more bytes"; -1 for a type a host never sends. */
+static int h4_lengths(const uint8_t *b, uint32_t n, uint32_t *hdr, uint32_t *pl)
+{
+    if (n < 1) return 0;
+    switch (b[0]) {
+    case 0x01: *hdr = 4; if (n < 4) return 0; *pl = b[3]; return 1;      /* cmd */
+    case 0x02: *hdr = 5; if (n < 5) return 0;                            /* ACL */
+               *pl = (uint32_t)b[3] | (uint32_t)b[4] << 8; return 1;
+    case 0x03: *hdr = 4; if (n < 4) return 0; *pl = b[3]; return 1;      /* SCO */
+    case 0x05: *hdr = 5; if (n < 5) return 0;                            /* ISO */
+               *pl = ((uint32_t)b[3] | (uint32_t)b[4] << 8) & 0x3fff; return 1;
+    default:   return -1;
+    }
+}
+
+static void h4_readable(struct ctx *x)
+{
+    ssize_t n = read(x->vhci_fd, x->h4buf + x->h4used,
+                     sizeof(x->h4buf) - x->h4used);
+    if (n == 0) { h4_drop(x, "disconnected"); return; }
+    if (n < 0) {
+        if (errno == EINTR || errno == EAGAIN) return;
+        h4_drop(x, "read failed");
+        return;
+    }
+    x->h4used += (uint32_t)n;
+    for (;;) {
+        uint32_t hdr = 0, pl = 0;
+        int k = h4_lengths(x->h4buf, x->h4used, &hdr, &pl);
+        if (k < 0) { h4_drop(x, "sent a bad packet type (stream out of sync)"); return; }
+        if (k == 0 || x->h4used < hdr + pl) return;
+        uint32_t total = hdr + pl;
+        x->hci_in++;
+        if (x->verbose)
+            fprintf(stderr, "vbt-controller: H4 in type %u len %u\n",
+                    x->h4buf[0], total);
+        vbt_ll_hci_from_host(x->ll, x->h4buf, total);
+        if (x->vhci_fd < 0) return;     /* dropped while handling it */
+        x->h4used -= total;
+        if (x->h4used) memmove(x->h4buf, x->h4buf + total, x->h4used);
+    }
+}
+
 static void usage(const char *p)
 {
     fprintf(stderr,
@@ -196,9 +322,12 @@ static void usage(const char *p)
         "  --node-id <id>    Node identity for the medium (default: vbt-host)\n"
         "  --bdaddr <addr>   Public device address (default: derived from id)\n"
         "  --vhci <path>     vhci device path (default: %s)\n"
+        "  --h4-listen <path>  Serve H4 on a unix socket instead of vhci\n"
+        "                    (for a userspace host such as Bumble; no root)\n"
+        "  --bredr           Dual-mode (BR/EDR + LE) feature set\n"
         "  -v                Verbose logging\n"
         "  -h                Help\n\n"
-        "Load hci_vhci first:  sudo modprobe hci_vhci\n",
+        "For vhci, load hci_vhci first:  sudo modprobe hci_vhci\n",
         p, VHCI_PATH);
 }
 
@@ -206,7 +335,9 @@ int main(int argc, char **argv)
 {
     struct ctx x;
     memset(&x, 0, sizeof(x));
-    x.vhci_fd = x.medium_fd = -1;
+    x.vhci_fd = x.medium_fd = x.listen_fd = -1;
+    const char *h4_path = NULL;
+    bool bredr = false;
     snprintf(x.node_id, sizeof(x.node_id), "vbt-host");
     const char *vhci_path = VHCI_PATH;
     uint8_t bdaddr[6];
@@ -216,6 +347,8 @@ int main(int argc, char **argv)
         { "node-id", required_argument, 0, 'n' },
         { "bdaddr",  required_argument, 0, 'b' },
         { "vhci",    required_argument, 0, 'V' },
+        { "h4-listen", required_argument, 0, 'H' },
+        { "bredr",   no_argument,       0, 'B' },
         { 0, 0, 0, 0 },
     };
     int opt;
@@ -229,6 +362,8 @@ int main(int argc, char **argv)
             bdaddr_set = true;
             break;
         case 'V': vhci_path = optarg; break;
+        case 'H': h4_path = optarg; break;
+        case 'B': bredr = true; break;
         case 'v': x.verbose = true; break;
         case 'h': default: usage(argv[0]); return opt == 'h' ? 0 : 2;
         }
@@ -248,6 +383,18 @@ int main(int argc, char **argv)
     struct vbt_ll_ops ops = { cb_hci_to_host, cb_pdu_to_medium, &x };
     x.ll = vbt_ll_new(&ops, bdaddr);
     if (!x.ll) { fprintf(stderr, "out of memory\n"); return 1; }
+    if (bredr) vbt_ll_set_bredr(x.ll, true);
+    char astr[24];
+    vbt_addr_format(astr, sizeof(astr), bdaddr);
+
+    if (h4_path) {
+        x.h4 = true;
+        x.listen_fd = h4_listen(h4_path);
+        if (x.listen_fd < 0) return 1;
+        fprintf(stderr, "vbt-controller: controller %s serving H4 on %s\n",
+                astr, h4_path);
+        goto run;
+    }
 
     /* Open vhci and create the controller device. */
     x.vhci_fd = open(vhci_path, O_RDWR);
@@ -263,9 +410,9 @@ int main(int argc, char **argv)
                 strerror(errno));
         return 1;
     }
-    char astr[24];
-    vbt_addr_format(astr, sizeof(astr), bdaddr);
     fprintf(stderr, "vbt-controller: created vhci controller %s\n", astr);
+
+run:
 
     if (!connect_medium(&x))
         fprintf(stderr, "vbt-controller: medium %s not up yet, retrying...\n",
@@ -275,7 +422,10 @@ int main(int argc, char **argv)
     while (g_running) {
         struct pollfd pfds[2];
         int nf = 0;
-        pfds[nf].fd = x.vhci_fd; pfds[nf].events = POLLIN; nf++;
+        /* Row 0: the host, or (H4 mode, nobody connected) the listener. */
+        bool listening = x.h4 && x.vhci_fd < 0;
+        pfds[nf].fd = listening ? x.listen_fd : x.vhci_fd;
+        pfds[nf].events = POLLIN; nf++;
         int medium_row = -1;
         if (x.medium_fd >= 0) {
             pfds[nf].fd = x.medium_fd; pfds[nf].events = POLLIN;
@@ -285,8 +435,15 @@ int main(int argc, char **argv)
         uint64_t t = now_ms();
 
         if (r > 0) {
-            if (pfds[0].revents & (POLLERR | POLLHUP)) { g_running = 0; break; }
-            if (pfds[0].revents & POLLIN) vhci_readable(&x);
+            if (listening) {
+                if (pfds[0].revents & POLLIN) h4_accept(&x);
+            } else if (x.h4) {
+                if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))
+                    h4_readable(&x);
+            } else {
+                if (pfds[0].revents & (POLLERR | POLLHUP)) { g_running = 0; break; }
+                if (pfds[0].revents & POLLIN) vhci_readable(&x);
+            }
             if (medium_row >= 0 && (pfds[medium_row].revents & POLLIN))
                 medium_readable(&x);
         }
@@ -306,6 +463,7 @@ int main(int argc, char **argv)
             (unsigned long long)x.hci_in, (unsigned long long)x.hci_out,
             (unsigned long long)x.tx_pdus, (unsigned long long)x.rx_pdus);
     if (x.vhci_fd >= 0) close(x.vhci_fd);
+    if (x.listen_fd >= 0) { close(x.listen_fd); unlink(h4_path); }
     if (x.medium_fd >= 0) close(x.medium_fd);
     vbt_ll_free(x.ll);
     return 0;
