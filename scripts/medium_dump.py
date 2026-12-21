@@ -201,7 +201,9 @@ DLT_BLE_LL = 251
 
 class Pcap:
     def __init__(self, path):
-        self.f = open(path, 'wb')
+        # "-" is stdout, for piping (the caller has moved the text output
+        # to stderr; see main).
+        self.f = sys.stdout.buffer if path == '-' else open(path, 'wb')
         self.f.write(struct.pack('<IHHiIII', PCAP_MAGIC, 2, 4, 0, 0, 65535,
                                   DLT_BLE_LL))
 
@@ -228,11 +230,18 @@ def main():
     ap = argparse.ArgumentParser(description="Tap and decode the vbt medium")
     ap.add_argument("socket", help="path to the vbt-medium data socket")
     ap.add_argument("-v", "--verbose", action="store_true", help="hex dump each PDU")
-    ap.add_argument("-w", "--pcap", metavar="FILE", help="write a Wireshark pcap")
+    ap.add_argument("-w", "--pcap", metavar="FILE",
+                    help="write a Wireshark pcap ('-' for stdout, e.g. | wireshark -k -i -)")
     ap.add_argument("--node-id", default="dump", help="tap identity (default: dump)")
     ap.add_argument("--filter", choices=["adv", "data", "all"], default="all",
                     help="only show advertising, only connection data, or all")
     args = ap.parse_args()
+
+    # With the pcap on stdout, every human-readable line goes to stderr.
+    pcap_stream_stdout = args.pcap == '-'
+    if pcap_stream_stdout:
+        pcap = Pcap('-')
+        sys.stdout = sys.stderr
 
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
@@ -243,7 +252,8 @@ def main():
         sys.exit(1)
     s.sendall(make_hello(args.node_id))
 
-    pcap = Pcap(args.pcap) if args.pcap else None
+    if not pcap_stream_stdout:
+        pcap = Pcap(args.pcap) if args.pcap else None
     print(f"tapping {args.socket} as monitor '{args.node_id}'"
           + (f", writing {args.pcap}" if pcap else "") + " (Ctrl-C to stop)\n")
 
