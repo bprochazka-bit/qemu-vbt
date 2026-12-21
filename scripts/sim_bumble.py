@@ -409,9 +409,14 @@ async def run(args):
                 tasks.append(asyncio.create_task(sim.jiggler()))
 
             stop = asyncio.Event()
+            signalled = []
             loop = asyncio.get_running_loop()
+
+            def on_signal():
+                signalled.append(True)
+                stop.set()
             for s in (signal.SIGTERM, signal.SIGINT):
-                loop.add_signal_handler(s, stop.set)
+                loop.add_signal_handler(s, on_signal)
 
             async def watch_ctl():
                 while ctl.poll() is None:
@@ -422,7 +427,11 @@ async def run(args):
             await stop.wait()
             for tk in tasks:
                 tk.cancel()
-            return 0 if ctl.poll() is None else 1
+            # A stop by signal is a clean exit, even though systemd's
+            # SIGTERM reached the controller child too (it is in our cgroup).
+            # Only the controller dying on its own is a failure, so the
+            # unit restarts the pair.
+            return 0 if signalled or ctl.poll() is None else 1
     finally:
         if ctl.poll() is None:
             ctl.terminate()
