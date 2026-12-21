@@ -48,12 +48,16 @@ static void on_hci(void *ctx, const uint8_t *pkt, size_t len)
 }
 
 static int g_medium_down;      /* drop every frame (a vanished peer) */
+static int g_drop_le_empty;    /* drop LE empty PDUs (a peer predating them) */
 
 static void on_pdu(void *ctx, const struct vbt_frame_hdr *hdr,
                    const uint8_t *pdu, size_t pdu_len)
 {
     struct core *c = ctx;
     if (g_medium_down) return;
+    if (g_drop_le_empty && hdr->ll_type == VBT_LL_DATA && pdu_len >= 2 &&
+        (pdu[0] & 0x03) == 0x01 && pdu[1] == 0)
+        return;
     /* 2-node medium: deliver straight to the peer. */
     vbt_ll_pdu_from_medium(c->peer->ll, hdr, pdu, pdu_len);
 }
@@ -599,11 +603,125 @@ static void test_classic(void)
     vbt_ll_free(B.ll);
 }
 
+/* Advertise on P, connect from C asking for supervision timeout sto
+ * (10 ms units); time t. Returns false unless both sides connected. */
+static bool le_connect(struct core *P, struct core *C, const uint8_t *addr_p,
+                       uint16_t sto, uint64_t t, uint16_t *hc, uint16_t *hp)
+{
+    uint8_t pl, en1 = 1;
+    uint8_t advp[15] = { 0xa0,0x00, 0xa0,0x00, 0x00, 0x00, 0x00, 0,0,0,0,0,0, 0x07, 0x00 };
+    cmd(P, 0x2006, advp, sizeof(advp));
+    cmd(P, 0x200A, &en1, 1);
+    uint8_t cc[25] = { 0x10, 0, 0x10, 0, 0, 0 };
+    memcpy(cc + 6, addr_p, 6);
+    cc[13] = 0x18; cc[15] = 0x28;
+    cc[19] = (uint8_t)sto; cc[20] = (uint8_t)(sto >> 8);
+    clear_evts(P); clear_evts(C);
+    vbt_ll_tick(C->ll, t);
+    cmd(C, 0x200D, cc, sizeof(cc));
+    vbt_ll_tick(P->ll, t);                       /* beacon; C connects */
+    const uint8_t *a = find_evt(C, 0x3E, 0x01, &pl), *b = find_evt(P, 0x3E, 0x01, &pl);
+    if (!a || !b || a[1] || b[1]) return false;
+    *hc = (uint16_t)(a[2] | a[3] << 8);
+    *hp = (uint16_t)(b[2] | b[3] << 8);
+    return true;
+}
+
+static uint64_t run_both(struct core *A, struct core *B, uint64_t from, uint64_t to)
+{
+    for (; from <= to; from += 50) { vbt_ll_tick(A->ll, from); vbt_ll_tick(B->ll, from); }
+    return from;
+}
+
+static void test_le_supervision(void)
+{
+    printf("[8] LE link supervision\n");
+    uint8_t addr_p[6] = { 0x0c, 0, 0, 0, 0xbe, 0x02 }, addr_c[6] = { 0x0d, 0, 0, 0, 0xbe, 0x02 };
+    struct core P = { .name = "sensor" }, C = { .name = "phone" };
+    struct vbt_ll_ops op = { on_hci, on_pdu, &P }, oc = { on_hci, on_pdu, &C };
+    P.ll = vbt_ll_new(&op, addr_p);
+    C.ll = vbt_ll_new(&oc, addr_c);
+    P.peer = &C; C.peer = &P;
+    uint8_t pl;
+    const uint8_t *r, *rb;
+    uint16_t hc = 0, hp = 0;
+
+    check(le_connect(&P, &C, addr_p, 0x01F4, 1000, &hc, &hp), "connect, asking for a 5 s supervision timeout");
+    r = find_evt(&C, 0x3E, 0x01, &pl); rb = find_evt(&P, 0x3E, 0x01, &pl);
+    check(r && rb && (r[16] | r[17] << 8) == 0x01F4 && (rb[16] | rb[17] << 8) == 0x01F4,
+          "both sides report the 5 s timeout (the peripheral's from CONNECT_IND)");
+    clear_evts(&C); clear_evts(&P);
+    uint64_t t = run_both(&P, &C, 1000, 31000);
+    check(!find_evt(&C, 0x05, -1, &pl) && !find_evt(&P, 0x05, -1, &pl),
+          "an idle link stays up for 30 s (empty PDUs)");
+    uint16_t al = 0;
+    check(!find_acl(&P, 0, &al) && !find_acl(&C, 0, &al), "keepalives never reach the hosts as data");
+    g_medium_down = 1;
+    uint64_t t0 = t;
+    t = run_both(&P, &C, t, t0 + 4800);
+    check(!find_evt(&C, 0x05, -1, &pl), "... and survives 4.8 s of silence");
+    t = run_both(&P, &C, t, t0 + 5300);
+    r = find_evt(&C, 0x05, -1, &pl); rb = find_evt(&P, 0x05, -1, &pl);
+    check(r && rb && r[3] == 0x08 && rb[3] == 0x08,
+          "5 s without frames: Connection Timeout on both sides");
+    g_medium_down = 0;
+
+    /* BlueZ asks for 420 ms; the floor keeps a stalled tick from ending it. */
+    check(le_connect(&P, &C, addr_p, 0x002a, t, &hc, &hp), "connect, asking for 420 ms");
+    t = run_both(&P, &C, t, t + 1000);
+    clear_evts(&C);
+    g_medium_down = 1; t0 = t;
+    t = run_both(&P, &C, t, t0 + 1500);
+    check(!find_evt(&C, 0x05, -1, &pl), "420 ms asked, but 1.5 s of silence is survived (2 s floor)");
+    t = run_both(&P, &C, t, t0 + 2300);
+    r = find_evt(&C, 0x05, -1, &pl);
+    check(r && r[3] == 0x08, "... and 2 s ends it");
+    g_medium_down = 0;
+
+    /* Connection Update reaches the peer, timeout and all. */
+    check(le_connect(&P, &C, addr_p, 0x01F4, t, &hc, &hp), "connect again");
+    clear_evts(&C); clear_evts(&P);
+    uint8_t up[14] = { (uint8_t)hc, (uint8_t)(hc >> 8), 0x18, 0, 0x28, 0, 0, 0, 0xE8, 0x03 };
+    cmd(&C, 0x2013, up, sizeof(up));                         /* 10 s */
+    r = find_evt(&C, 0x3E, 0x03, &pl); rb = find_evt(&P, 0x3E, 0x03, &pl);
+    check(r && rb && (r[8] | r[9] << 8) == 0x03E8 && (rb[8] | rb[9] << 8) == 0x03E8,
+          "LE Connection Update: both hosts see the new 10 s timeout");
+    t = run_both(&P, &C, t, t + 1000);
+    clear_evts(&C); clear_evts(&P);
+    g_medium_down = 1; t0 = t;
+    t = run_both(&P, &C, t, t0 + 9000);
+    check(!find_evt(&C, 0x05, -1, &pl) && !find_evt(&P, 0x05, -1, &pl), "9 s of silence: still up under 10 s");
+    t = run_both(&P, &C, t, t0 + 10300);
+    check(find_evt(&C, 0x05, -1, &pl) && find_evt(&P, 0x05, -1, &pl), "10 s: timed out");
+    g_medium_down = 0;
+
+    /* A peer that predates keepalives is never timed out. */
+    g_drop_le_empty = 1;
+    check(le_connect(&P, &C, addr_p, 0x01F4, t, &hc, &hp), "connect with keepalives lost (old peer)");
+    clear_evts(&C); clear_evts(&P);
+    t = run_both(&P, &C, t, t + 30000);
+    check(!find_evt(&C, 0x05, -1, &pl) && !find_evt(&P, 0x05, -1, &pl),
+          "no keepalive ever heard: the link is left up, as before");
+    g_drop_le_empty = 0;
+    cmd(&C, 0x0406, (const uint8_t[]){ (uint8_t)hc, (uint8_t)(hc >> 8), 0x13 }, 3);
+
+    /* Power off ends the link at once. */
+    check(le_connect(&P, &C, addr_p, 0x01F4, t, &hc, &hp), "connect for power off");
+    t = run_both(&P, &C, t, t + 500);
+    clear_evts(&P);
+    vbt_ll_power_off(C.ll);
+    r = find_evt(&P, 0x05, -1, &pl);
+    check(r && r[3] == 0x15, "the phone's radio goes off: the sensor hears Power Off");
+    vbt_ll_free(P.ll);
+    vbt_ll_free(C.ll);
+}
+
 int main(void)
 {
     test_addr_text();
     test_bredr();
     test_classic();
+    test_le_supervision();
 
     uint8_t addr_p[6] = { 0xAA, 0, 0, 0, 0, 0x01 };
     uint8_t addr_c[6] = { 0xAA, 0, 0, 0, 0, 0x02 };

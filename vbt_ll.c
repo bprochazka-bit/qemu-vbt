@@ -123,6 +123,16 @@
 #define BASE_CONN_HANDLE              0x0040
 #define LE_ACL_MTU                    251
 #define LE_ACL_PKTS                   8
+/* LE supervision. An idle link sends an empty data PDU (what real LE sends
+ * every connection event) this often; a link that hears nothing for its
+ * supervision timeout ends with Connection Timeout. The timeout is the one
+ * the central's host asked for, but never under LE_STO_FLOOR_MS: a busy
+ * Nyxus can stall a tick for a few hundred ms, and BlueZ asks for 420 ms.
+ * It is enforced only once the peer has sent a keepalive, so a controller
+ * that predates them (a VM not yet restarted) keeps its links. */
+#define LE_ALIVE_MS                   250
+#define LE_STO_FLOOR_MS               2000
+#define LE_STO_DEFAULT                0x002a   /* 420 ms */
 
 /* Classic (BR/EDR) settings the host writes and reads back, and the
  * inquiry, pages and name requests under way. */
@@ -194,6 +204,8 @@ struct ll_conn {
     bool        local_done, local_ok, peer_done, peer_ok;
     uint32_t    local_val, peer_val;
     uint64_t    last_rx_ms, last_tx_ms;     /* supervision */
+    uint16_t    le_sto;          /* LE supervision timeout, 10 ms units */
+    bool        peer_alive;      /* LE peer sends keepalives (empty PDUs) */
 };
 
 struct vbt_ll {
@@ -226,6 +238,7 @@ struct vbt_ll {
     uint8_t     init_peer_addr_type;
     uint8_t     init_own_addr_type;
     uint16_t    init_interval;   /* connection interval (units of 1.25ms) */
+    uint16_t    init_sto;        /* supervision timeout asked for (10 ms) */
 
     /* Connections */
     struct ll_conn conns[VBT_LL_MAX_CONN];
@@ -352,7 +365,7 @@ static void evt_le_conn_complete(struct vbt_ll *ll, struct ll_conn *c,
     memcpy(p + n, c->peer_addr, 6); n += 6;
     p[n++] = 0x18; p[n++] = 0x00;     /* conn interval = 0x0018 (30 ms) */
     p[n++] = 0x00; p[n++] = 0x00;     /* latency */
-    p[n++] = 0x2a; p[n++] = 0x00;     /* supervision timeout = 0x002a */
+    p[n++] = (uint8_t)c->le_sto; p[n++] = (uint8_t)(c->le_sto >> 8);
     p[n++] = 0x00;                    /* central clock accuracy */
     p[2] = (uint8_t)(n - 3);
     send_hci(ll, p, n);
@@ -463,6 +476,7 @@ static void send_data_pdu(struct vbt_ll *ll, struct ll_conn *c,
                                           ll->init_own_addr_type);
     fill_hdr(ll, &h, VBT_LL_DATA, c->access_addr, 5, src, stype, pdu_len);
     h.conn_handle = c->handle;
+    c->last_tx_ms = ll->now_ms;
     if (ll->ops.pdu_to_medium)
         ll->ops.pdu_to_medium(ll->ops.ctx, &h, pdu, pdu_len);
 }
@@ -546,6 +560,16 @@ static void report_adv(struct vbt_ll *ll, uint8_t event_type,
     send_hci(ll, p, n);
 }
 
+static void evt_le_conn_update(struct vbt_ll *ll, struct ll_conn *c)
+{
+    uint8_t p[14] = { HCI_EVT_PKT, EVT_LE_META, 10, SUB_LE_CONN_UPDATE_COMPLETE,
+                      HCI_SUCCESS, (uint8_t)c->handle, (uint8_t)(c->handle >> 8),
+                      0x18, 0x00,                      /* interval 30 ms */
+                      0x00, 0x00,                      /* latency */
+                      (uint8_t)c->le_sto, (uint8_t)(c->le_sto >> 8) };
+    send_hci(ll, p, 13);
+}
+
 static void send_connect_ind(struct vbt_ll *ll, const uint8_t *adva,
                              uint8_t adva_type, struct ll_conn *c)
 {
@@ -569,7 +593,8 @@ static void send_connect_ind(struct vbt_ll *ll, const uint8_t *adva,
     pdu[22] = 0x00; pdu[23] = 0x00;                   /* WinOffset */
     pdu[24] = 0x18; pdu[25] = 0x00;                   /* Interval = 30 ms */
     pdu[26] = 0x00; pdu[27] = 0x00;                   /* Latency */
-    pdu[28] = 0x2a; pdu[29] = 0x00;                   /* Timeout */
+    pdu[28] = (uint8_t)c->le_sto;                     /* Timeout */
+    pdu[29] = (uint8_t)(c->le_sto >> 8);
     pdu[30] = 0xff; pdu[31] = 0xff; pdu[32] = 0xff;   /* ChM */
     pdu[33] = 0xff; pdu[34] = 0x1f;
     pdu[35] = 0x00;                                   /* Hop/SCA */
@@ -691,6 +716,12 @@ static void handle_ll_control(struct vbt_ll *ll, struct ll_conn *c,
         }
         break;
     case LL_CONNECTION_UPDATE_IND:
+        if (plen >= 1 + 11) {
+            uint16_t sto = (uint16_t)(payload[8] | payload[9] << 8);
+            if (sto) c->le_sto = sto;
+            evt_le_conn_update(ll, c);
+        }
+        break;
     case LL_CHANNEL_MAP_IND:
     default:
         break;
@@ -709,6 +740,8 @@ static void handle_le_create_conn(struct vbt_ll *ll, const uint8_t *params,
     ll->init_peer_addr_type = params[5];
     memcpy(ll->init_peer_addr, params + 6, 6);
     ll->init_own_addr_type = params[12];
+    /* ... ConnIntervalMin(2) Max(2) Latency(2) SupervisionTimeout(2) ... */
+    ll->init_sto = plen >= 21 ? (uint16_t)(params[19] | params[20] << 8) : 0;
     ll->state = LL_INITIATING;
     cmd_status(ll, OP_LE_CREATE_CONN, HCI_SUCCESS);
 }
@@ -1578,13 +1611,16 @@ static void br_acl_tx(struct vbt_ll *ll, struct ll_conn *c, uint8_t pb,
     c->last_tx_ms = ll->now_ms;
 }
 
-/* Hang up every Classic link, as a controller powering off would. */
-static void br_drop_all(struct vbt_ll *ll, uint8_t reason)
+/* Hang up every link, as a controller powering off would. */
+static void drop_all_links(struct vbt_ll *ll, uint8_t reason)
 {
     for (int i = 0; i < VBT_LL_MAX_CONN; i++) {
         struct ll_conn *c = &ll->conns[i];
-        if (c->active && c->br)
+        if (!c->active) continue;
+        if (c->br)
             br_send(ll, VBT_BR_DETACH, c->peer_addr, c->access_addr, &reason, 1);
+        else
+            send_ll_control(ll, c, LL_TERMINATE_IND, &reason, 1);
     }
 }
 
@@ -1612,6 +1648,8 @@ static void bredr_tick(struct vbt_ll *ll)
         if (!c->active || !c->br) continue;
         uint64_t lsto_ms = (uint64_t)c->lsto * 5u / 8u;   /* 0: never */
         if (lsto_ms && ll->now_ms > c->last_rx_ms + lsto_ms) {
+            uint8_t r = HCI_CONN_TIMEOUT;   /* heard only if the peer is there */
+            br_send(ll, VBT_BR_DETACH, c->peer_addr, c->access_addr, &r, 1);
             c->active = false;
             evt_disconn_complete(ll, c->handle, HCI_CONN_TIMEOUT);
             continue;
@@ -2148,7 +2186,7 @@ static void dispatch_command(struct vbt_ll *ll, const uint8_t *pkt, size_t len)
 
     switch (opcode) {
     case OP_RESET:
-        br_drop_all(ll, HCI_POWER_OFF);
+        drop_all_links(ll, HCI_POWER_OFF);
         memset(ll->conns, 0, sizeof(ll->conns));
         ll->state = LL_IDLE;
         ll->adv_enabled = ll->scan_enabled = false;
@@ -2348,22 +2386,21 @@ static void dispatch_command(struct vbt_ll *ll, const uint8_t *pkt, size_t len)
         break;
 
     case OP_LE_CONN_UPDATE: {
+        /* Handle(2) IntervalMin(2) Max(2) Latency(2) Timeout(2) CE(4) */
         cmd_status(ll, opcode, HCI_SUCCESS);
         if (plen >= 2) {
             uint16_t h = (uint16_t)(params[0] | (params[1] << 8));
             struct ll_conn *c = conn_by_handle(ll, h);
-            if (c) {
-                uint8_t p[16];
-                p[0] = HCI_EVT_PKT; p[1] = EVT_LE_META; p[2] = 0;
-                int n = 3;
-                p[n++] = SUB_LE_CONN_UPDATE_COMPLETE;
-                p[n++] = HCI_SUCCESS;
-                p[n++] = (uint8_t)(h & 0xff); p[n++] = (uint8_t)(h >> 8);
-                p[n++] = 0x18; p[n++] = 0x00;   /* interval */
-                p[n++] = 0x00; p[n++] = 0x00;   /* latency */
-                p[n++] = 0x2a; p[n++] = 0x00;   /* timeout */
-                p[2] = (uint8_t)(n - 3);
-                send_hci(ll, p, n);
+            if (c && !c->br) {
+                uint16_t sto = plen >= 10 ? (uint16_t)(params[8] | params[9] << 8) : 0;
+                if (sto >= 0x000a && sto <= 0x0c80) c->le_sto = sto;
+                /* The peer takes the new parameters too (LL_CONNECTION_
+                 * UPDATE_IND: WinSize WinOffset(2) Interval(2) Latency(2)
+                 * Timeout(2) Instant(2)). */
+                uint8_t u[11] = { 0x03, 0, 0, 0x18, 0, 0, 0,
+                                  (uint8_t)c->le_sto, (uint8_t)(c->le_sto >> 8), 0, 0 };
+                send_ll_control(ll, c, LL_CONNECTION_UPDATE_IND, u, sizeof(u));
+                evt_le_conn_update(ll, c);
             }
         }
         break;
@@ -2575,6 +2612,9 @@ void vbt_ll_pdu_from_medium(struct vbt_ll *ll, const struct vbt_frame_hdr *hdr,
                     c->access_addr = (ll_rand32(ll) & 0x7fffffff) | 0x00400000;
                     if (c->access_addr == VBT_ADV_ACCESS_ADDR) c->access_addr ^= 0x1;
                     c->role = 0;                     /* central */
+                    c->le_sto = (ll->init_sto >= 0x000a && ll->init_sto <= 0x0c80)
+                                ? ll->init_sto : LE_STO_DEFAULT;
+                    c->last_rx_ms = c->last_tx_ms = ll->now_ms;
                     c->peer_addr_type = txadd;
                     memcpy(c->peer_addr, adva, 6);
                     send_connect_ind(ll, adva, txadd, c);
@@ -2638,6 +2678,9 @@ void vbt_ll_pdu_from_medium(struct vbt_ll *ll, const struct vbt_frame_hdr *hdr,
             if (!c) return;
             memcpy(&c->access_addr, body + 12, 4);
             c->role = 1;                             /* peripheral */
+            c->le_sto = (uint16_t)(body[26] | body[27] << 8);
+            if (!c->le_sto) c->le_sto = LE_STO_DEFAULT;
+            c->last_rx_ms = c->last_tx_ms = ll->now_ms;
             c->peer_addr_type = (pdu[0] & (1u << 6)) ? 1 : 0;
             memcpy(c->peer_addr, inita, 6);
             ll->adv_enabled = false;
@@ -2656,6 +2699,8 @@ void vbt_ll_pdu_from_medium(struct vbt_ll *ll, const struct vbt_frame_hdr *hdr,
         uint8_t llid = pdu[0] & 0x03;
         uint8_t body_len = pdu[1];
         if ((size_t)(2 + body_len) > pdu_len) body_len = (uint8_t)(pdu_len - 2);
+        c->last_rx_ms = ll->now_ms;
+        if (llid == LLID_CONT && body_len == 0) c->peer_alive = true;
         if (llid == LLID_CONTROL) {
             handle_ll_control(ll, c, pdu + 2, body_len);
         } else if (llid == LLID_START || llid == LLID_CONT) {
@@ -2670,14 +2715,39 @@ void vbt_ll_set_bredr(struct vbt_ll *ll, bool on) { ll->bredr = on; }
 
 void vbt_ll_power_off(struct vbt_ll *ll)
 {
-    br_drop_all(ll, HCI_POWER_OFF);
+    drop_all_links(ll, HCI_POWER_OFF);
     for (int i = 0; i < VBT_LL_MAX_CONN; i++)
-        if (ll->conns[i].br) ll->conns[i].active = false;
+        ll->conns[i].active = false;
+}
+
+/* LE keepalives and supervision timeouts. */
+static void le_supervise(struct vbt_ll *ll)
+{
+    for (int i = 0; i < VBT_LL_MAX_CONN; i++) {
+        struct ll_conn *c = &ll->conns[i];
+        if (!c->active || c->br) continue;
+        uint64_t sto = (uint64_t)c->le_sto * 10u;
+        if (sto < LE_STO_FLOOR_MS) sto = LE_STO_FLOOR_MS;
+        if (c->peer_alive && ll->now_ms > c->last_rx_ms + sto) {
+            /* Also tell the peer, in case only its frames were lost; the
+             * hub drops the route on seeing it. */
+            uint8_t r = HCI_CONN_TIMEOUT;
+            send_ll_control(ll, c, LL_TERMINATE_IND, &r, 1);
+            c->active = false;
+            evt_disconn_complete(ll, c->handle, HCI_CONN_TIMEOUT);
+            continue;
+        }
+        if (ll->now_ms >= c->last_tx_ms + LE_ALIVE_MS) {
+            uint8_t empty[2] = { LLID_CONT, 0 };
+            send_data_pdu(ll, c, empty, 2);
+        }
+    }
 }
 
 void vbt_ll_tick(struct vbt_ll *ll, uint64_t now_ms)
 {
     ll->now_ms = now_ms;
+    le_supervise(ll);
     if (ll->bredr) bredr_tick(ll);
     if (ll->adv_enabled) {
         if (ll->last_adv_ms == 0 ||

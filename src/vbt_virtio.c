@@ -253,6 +253,7 @@ static void virtio_bt_device_unrealize(DeviceState *dev)
     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
     VirtIOBT *s = VIRTIO_BT(dev);
 
+    if (s->ll) vbt_ll_power_off(s->ll);   /* peers hear the links end */
     vbt_qmedium_stop(&s->m);
     if (s->ll) { vbt_ll_free(s->ll); s->ll = NULL; }
 

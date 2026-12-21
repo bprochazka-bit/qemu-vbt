@@ -318,8 +318,23 @@ and encryption are modelled, not cryptographic: the medium is trusted.
 Idle links send a keepalive each second, and a link that hears nothing
 for its supervision timeout (20 s unless the host sets another) ends with
 Connection Timeout, so a peer that vanishes doesn't leave a dead link. A
-controller that shuts down detaches its links (Power Off). There is no
+controller that shuts down detaches its links (Power Off). LE links do the
+same: see "LE link supervision". There is no
 SCO/eSCO (no hands-free voice).
+
+### LE link supervision
+
+An idle LE link sends an empty data PDU every 250 ms, as real LE sends one
+every connection event. A link that hears nothing for its supervision
+timeout ends with Connection Timeout on both sides. The timeout is the one
+the central's host asked for: it is carried in CONNECT_IND, and LE
+Connection Update changes it on both ends. It is never shorter than 2 s,
+though, because a busy host can stall a controller tick for a few hundred
+ms and BlueZ asks for 420 ms. A controller only enforces it once its peer
+has sent a keepalive, so links to controllers older than this change stay
+up as before. A controller that shuts down (vbt-controller exiting, a
+device unplugged from QEMU) terminates its links with Power Off. A link
+that times out also sends a terminate, which frees the hub's route.
 
 The hub fans Classic frames out like advertising, and each controller
 keeps the ones addressed to it. `medium_dump.py` decodes them (`--filter
@@ -483,9 +498,9 @@ fan-out once a topology is laid out.
 
 - Classic is ACL only: no SCO/eSCO, so no hands-free (HFP/HSP) voice.
   Pairing and encryption are modelled, not cryptographic.
-- LE connections have no supervision timeout yet (Classic links do): an
-  LE peer that vanishes leaves the other side connected until its host
-  disconnects.
+- LE supervision needs both ends on this version: a link to a controller
+  that predates LE keepalives (a VM started on an older QEMU) is never
+  timed out, as before.
 - No regulatory / real-RF modelling — this is a virtual medium.
 - The hub must be running for PDUs to flow.
 - The propagation model is a coarse log-distance estimate, not a

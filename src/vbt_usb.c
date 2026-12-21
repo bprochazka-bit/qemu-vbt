@@ -416,6 +416,7 @@ static void usb_vbt_realize(USBDevice *dev, Error **errp)
 static void usb_vbt_unrealize(USBDevice *dev)
 {
     USBVbtState *s = USB_VBT(dev);
+    if (s->ll) vbt_ll_power_off(s->ll);   /* peers hear the links end */
     vbt_qmedium_stop(&s->m);
     if (s->ll) { vbt_ll_free(s->ll); s->ll = NULL; }
     vbt_hcilog_close(&s->hci_log);

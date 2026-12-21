@@ -557,6 +557,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "vbt-vhost: QEMU disconnected\n");
     }
 
+    if (g.ll && g.medium_fd >= 0)
+        vbt_ll_power_off(g.ll);              /* peers hear the links end */
     if (g.medium_fd >= 0) close(g.medium_fd);
     if (g.listen_fd >= 0) close(g.listen_fd);
     unlink(sock_path);
