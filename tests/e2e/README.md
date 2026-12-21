@@ -61,7 +61,10 @@ with a handler that accepts, compiled with `csc`, which is what Settings
 does. Then it lists the devices Windows created and reads one typed line.
 With `vbt-sim-bumble --profile keyboard --type-text 'hello\n'` on the
 medium, Windows 10 pairs Just Works, installs `HID Keyboard Device` with
-its in-box drivers, and the typed text arrives in that console. A
+its in-box drivers, and the typed text arrives in that console. With
+`-classic -name 'BT Speaker' -play 5` it pairs a Classic speaker
+(`vbt-sim-bumble --profile speaker`) and plays a 5 s tone to it; `-repair`
+forgets an old pairing first, `-playonly` just plays. A
 throwaway guest can log in automatically: set the Winlogon
 `AutoAdminLogon`, `DefaultUserName` and `DefaultPassword` values. To check whether the adapter is up,
 look in Device Manager under Bluetooth, or at the BTHUSB entries in the

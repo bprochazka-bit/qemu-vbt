@@ -151,9 +151,8 @@ for `btmon -r` or Wireshark; QEMU's user must be able to write it, e.g.
 It reports Classic (BR/EDR) features and accepts the host's Classic setup
 (class of device, name, scan mode, SSP, link policy…). Windows needs this:
 it stops initialising an LE-only radio ("A required feature (LMP) is not
-supported by the adapter"). The medium carries no Classic traffic yet, so
-inquiries find nothing and Classic connections fail with Page Timeout.
-LE works as before.
+supported by the adapter"). Dual-mode controllers on one medium talk
+Classic to each other: see "Classic (BR/EDR)" below. LE works as before.
 
 **`virtio-bluetooth-pci`.** A virtio device:
 
@@ -273,8 +272,8 @@ python3 -c 'import asyncio; from bumble.transport import open_transport; ...'
 
 ### 2d. Everyday devices (vbt-sim-bumble)
 
-`vbt-sim-bumble` (`scripts/sim_bumble.py`) plays an ordinary BLE product on
-the medium with Bumble over `--h4-listen`:
+`vbt-sim-bumble` (`scripts/sim_bumble.py`) plays an ordinary Bluetooth
+product on the medium with Bumble over `--h4-listen`:
 
 | Profile | What a guest sees |
 |---|---|
@@ -284,9 +283,18 @@ the medium with Bumble over `--h4-listen`:
 | `mouse` | HID-over-GATT mouse; `--jiggle` moves the pointer |
 | `thermometer` | Environmental Sensing (temperature, humidity) and BTHome v2 broadcasts |
 | `door-sensor`, `motion-sensor` | BTHome v2 broadcasts of open/closed and motion events |
-| `speaker` | LE speaker: Volume Control (encrypted), Battery, Device Information |
+| `speaker` | Classic A2DP audio sink (SBC), class Loudspeaker; LE Volume Control (encrypted), Battery, Device Information |
+| `headphones` | Classic A2DP audio sink (SBC), class Headphones; LE Battery, Device Information |
 
-Every profile uses Just Works bonding.
+Every profile uses Just Works bonding. `speaker` and `headphones` are
+dual-mode (`--le-only` keeps just their LE side): discoverable and
+connectable over Classic, with an A2DP sink in SDP that a PC pairs and
+plays audio to. The sim logs what it is played; `--audio-out FILE` keeps
+the SBC stream (VLC and ffmpeg play it). Bonds are kept in `--keystore
+FILE` (under systemd, `$STATE_DIRECTORY/bt-keys.json` by default),
+otherwise in memory. With saved bonds the device pages the PC it was last
+paired with when it starts, as a real speaker does when switched on, and
+the PC reconnects its audio.
 
 ```bash
 vbt-sim-bumble /run/vbt/brk.sock --profile keyboard --node-id kbd-1 \
@@ -295,8 +303,45 @@ vbt-sim-bumble /run/vbt/brk.sock --profile keyboard --node-id kbd-1 \
 
 Checked with a stock Debian 13 guest on usb-vbt: BlueZ pairs the keyboard,
 the kernel creates an input device, and the typed text arrives as key
-events. Classic (BR/EDR) audio is not simulated yet. `speaker` is the LE
-side of a speaker only.
+events. Windows 10 pairs it too (`tests/e2e/win-pair.ps1`) and installs
+"HID Keyboard Device". For the speaker, see "Classic (BR/EDR)" below.
+
+### Classic (BR/EDR)
+
+Dual-mode controllers (`usb-vbt` by default, `vbt-controller --bredr`)
+carry Classic between them as `VBT_LL_BR` frames (`vbt.h`): inquiry
+(standard, RSSI and extended results with EIR), page and accept, remote
+name, ACL links, role switch, sniff, and security: link-key
+authentication, Secure Simple Pairing (Just Works, numeric comparison,
+passkey entry), legacy PIN pairing, and encryption. As with LE, pairing
+and encryption are modelled, not cryptographic: the medium is trusted.
+Idle links send a keepalive each second, and a link that hears nothing
+for its supervision timeout (20 s unless the host sets another) ends with
+Connection Timeout, so a peer that vanishes doesn't leave a dead link. A
+controller that shuts down detaches its links (Power Off). There is no
+SCO/eSCO (no hands-free voice).
+
+The hub fans Classic frames out like advertising, and each controller
+keeps the ones addressed to it. `medium_dump.py` decodes them (`--filter
+br`), but leaves them out of its pcap, which is LE Link Layer. An LE
+sniffer can't see Classic either.
+
+Checked on Nyxus with in-box drivers (2026-12-20):
+
+* **Debian 13, BlueZ 5.82, `btusb`:** inquiry found the speaker sim with
+  class and name. SSP Just Works paired it (unauthenticated key), and SDP
+  listed its Audio Sink. Reconnecting authenticated with the stored key
+  and encrypted. An L2CAP channel to AVDTP got the sink endpoint back.
+  `bluetoothctl connect` needs an audio daemon (PipeWire) in the guest
+  to go further, as on real hardware.
+* **Windows 10 22H2, `bthusb`:** `win-pair.ps1 -classic -name 'BT
+  Speaker' -play 5` found the speaker by inquiry and paired it.
+  Windows installed "Speakers (BT Speaker Stereo)" and played a 440 Hz
+  tone through its A2DP source. The SBC the sim received had all its
+  energy in the lowest subband, as that tone should. After a restart, the
+  sim paged Windows; Windows authenticated, opened A2DP and played
+  again. When the sim was killed, Windows timed the link out after 20 s;
+  when it was stopped cleanly, Windows saw Power Off at once.
 
 ### 3. Discover, pair, use services
 
@@ -404,11 +449,9 @@ fan-out once a topology is laid out.
 
 ## Status
 
-* **BLE-first.** BR/EDR (Classic) PDU types are reserved in the wire
-  protocol's `ll_type` namespace but not yet emitted or filtered. The
-  controller can *present* as dual-mode (`vbt_ll_set_bredr`, `usb-vbt`'s
-  default) so hosts that insist on Classic initialise it, but there is no
-  Classic traffic yet.
+* **LE and Classic.** Dual-mode controllers (`vbt_ll_set_bredr`,
+  `usb-vbt`'s default) inquire, page, pair and carry ACL between them
+  (see "Classic (BR/EDR)"); LE-only ones ignore Classic frames.
 * The **medium hub** and its routing/propagation logic are covered by
   `tests/harness.py`.
 * See [`src/README.md`](src/README.md) for the QEMU device's build and
@@ -429,17 +472,20 @@ fan-out once a topology is laid out.
   Windows 10 22H2 guest bound its in-box `bthusb.sys`; the adapter reports
   OK, with LE and Classic. From Windows (`tests/e2e/win-central.ps1`) it
   scanned, found both Linux peripherals, connected, discovered GATT and
-  read every open characteristic. Not yet verified: pairing initiated
-  from Windows, because Windows pairs only from an interactive session
-  and the test ran as SYSTEM.
+  read every open characteristic. Pairing from Windows works from a
+  logged-in session with custom pairing (`tests/e2e/win-pair.ps1`); the
+  basic `PairAsync` fails at once outside a packaged app.
 * Addresses are carried LSB-first, as on HCI and the air; text forms
   (`bdaddr=`, `--bdaddr`, `--addr`, the hub's control commands and logs)
   are written MSB-first like every Bluetooth tool shows them.
 
 ## Limitations
 
-- BLE only on the medium (no BR/EDR Classic traffic yet; `usb-vbt` only
-  presents as dual-mode).
+- Classic is ACL only: no SCO/eSCO, so no hands-free (HFP/HSP) voice.
+  Pairing and encryption are modelled, not cryptographic.
+- LE connections have no supervision timeout yet (Classic links do): an
+  LE peer that vanishes leaves the other side connected until its host
+  disconnects.
 - No regulatory / real-RF modelling — this is a virtual medium.
 - The hub must be running for PDUs to flow.
 - The propagation model is a coarse log-distance estimate, not a
