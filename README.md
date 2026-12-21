@@ -271,6 +271,33 @@ python3 -c 'import asyncio; from bumble.transport import open_transport; ...'
 `--bredr` gives the controller the dual-mode (BR/EDR + LE) feature set.
 `packaging/bumble/` builds the pinned python3-bumble .deb for Debian 13.
 
+### 2d. Everyday devices (vbt-sim-bumble)
+
+`vbt-sim-bumble` (`scripts/sim_bumble.py`) plays an ordinary BLE product on
+the medium with Bumble over `--h4-listen`:
+
+| Profile | What a guest sees |
+|---|---|
+| `watch` | Smart watch: Heart Rate (notify), Battery, Current Time, Device Information |
+| `fitness-band` | Sports band: Heart Rate every second, Battery |
+| `keyboard` | HID-over-GATT keyboard; `--type-text` types into the paired host |
+| `mouse` | HID-over-GATT mouse; `--jiggle` moves the pointer |
+| `thermometer` | Environmental Sensing (temperature, humidity) and BTHome v2 broadcasts |
+| `door-sensor`, `motion-sensor` | BTHome v2 broadcasts of open/closed and motion events |
+| `speaker` | LE speaker: Volume Control (encrypted), Battery, Device Information |
+
+Every profile uses Just Works bonding.
+
+```bash
+vbt-sim-bumble /run/vbt/brk.sock --profile keyboard --node-id kbd-1 \
+    --type-text 'hello\n' --type-every 60
+```
+
+Checked with a stock Debian 13 guest on usb-vbt: BlueZ pairs the keyboard,
+the kernel creates an input device, and the typed text arrives as key
+events. Classic (BR/EDR) audio is not simulated yet. `speaker` is the LE
+side of a speaker only.
+
 ### 3. Discover, pair, use services
 
 With one node advertising and another scanning, the flows are the normal

@@ -64,16 +64,21 @@ INSTALL ?= install
 # it by a stable name on PATH, alongside the compiled userspace binaries.
 SIM_PERIPHERAL_SRC := scripts/sim_peripheral.py
 SIM_PERIPHERAL_BIN := vbt-sim-peripheral
+# Everyday devices (watch, keyboard, sensors, speaker) played by Bumble over
+# vbt-controller --h4-listen. Needs python3-bumble (packaging/bumble).
+SIM_BUMBLE_SRC := scripts/sim_bumble.py
+SIM_BUMBLE_BIN := vbt-sim-bumble
 
 install: $(USERSPACE_BINS)
 	$(INSTALL) -d $(DESTDIR)$(BINDIR)
 	$(INSTALL) -m 0755 $(USERSPACE_BINS) $(DESTDIR)$(BINDIR)
 	$(INSTALL) -m 0755 $(SIM_PERIPHERAL_SRC) \
 		$(DESTDIR)$(BINDIR)/$(SIM_PERIPHERAL_BIN)
+	$(INSTALL) -m 0755 $(SIM_BUMBLE_SRC) $(DESTDIR)$(BINDIR)/$(SIM_BUMBLE_BIN)
 
 uninstall:
 	rm -f $(addprefix $(DESTDIR)$(BINDIR)/,$(USERSPACE_BINS))
-	rm -f $(DESTDIR)$(BINDIR)/$(SIM_PERIPHERAL_BIN)
+	rm -f $(DESTDIR)$(BINDIR)/$(SIM_PERIPHERAL_BIN) $(DESTDIR)$(BINDIR)/$(SIM_BUMBLE_BIN)
 
 test: vbt-medium test-ll
 	./test-ll
