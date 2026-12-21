@@ -35,9 +35,11 @@
  *   [uint8_t pdu[...]]                        -- raw BLE Link-Layer PDU
  *
  * Protocol version history:
- *   v1: BLE advertising + data physical-channel PDUs. BR/EDR (Classic)
- *       PDU types are reserved in the ll_type namespace for a later phase
- *       but not yet emitted or filtered.
+ *   v1: BLE advertising + data physical-channel PDUs.
+ *   v1 + Classic: ll_type VBT_LL_BR carries BR/EDR messages (inquiry,
+ *       page, name, LMP-level link control and ACL data) between
+ *       dual-mode controllers; see "BR/EDR messages" below. Hubs that
+ *       predate it drop these frames, which only disables Classic.
  */
 
 #ifndef VBT_H
@@ -78,8 +80,51 @@ typedef __s8 int8_t;
  * ================================================================ */
 #define VBT_LL_ADV               0x01  /* advertising physical channel PDU */
 #define VBT_LL_DATA              0x02  /* data physical channel PDU (conn) */
-/* 0x10..0x1F reserved for BR/EDR (Classic) baseband PDUs — not used in v1 */
+/* 0x10..0x1F reserved for BR/EDR (Classic); 0x10 is in use. */
 #define VBT_LL_BR_RESERVED_BASE  0x10
+#define VBT_LL_BR                0x10  /* BR/EDR message (see below) */
+
+/* ================================================================
+ *  BR/EDR messages (ll_type VBT_LL_BR)
+ *
+ *  Classic is modelled at the level of what the controllers tell each
+ *  other, not the baseband: no hopping, no slots, no real LMP. The hub
+ *  fans every BR frame out to all nodes (with propagation), like
+ *  advertising; each controller keeps only frames addressed to it.
+ *
+ *    pdu[0]     VBT_BR_* message type
+ *    pdu[1..6]  destination BD_ADDR, LSB first (all zero: inquiry)
+ *    pdu[7..]   body
+ *
+ *  The header's tx_addr is the sender's public address and access_addr
+ *  the link id the pager picked (0 outside a link). As with LE, the
+ *  medium is trusted: pairing and encryption are modelled, not
+ *  cryptographic, so a medium capture shows link keys' inputs.
+ * ================================================================ */
+#define VBT_BR_HDR               7
+#define VBT_BR_INQUIRY           0x01  /* LAP[3] */
+#define VBT_BR_INQUIRY_RSP       0x02  /* CoD[3] clkoff[2] psrm feats eir[240] */
+#define VBT_BR_PAGE              0x03  /* CoD[3] feats allow_role_switch */
+#define VBT_BR_PAGE_RSP          0x04  /* status acceptor_role feats */
+#define VBT_BR_NAME_REQ          0x05  /* (empty) */
+#define VBT_BR_NAME_RSP          0x06  /* feats name[248] */
+#define VBT_BR_DETACH            0x07  /* reason */
+#define VBT_BR_ACL               0x08  /* start(1) L2CAP bytes */
+#define VBT_BR_LMP               0x09  /* VBT_LMP_* op, params */
+/* "feats" above is the sender's host features (extended features page 1:
+ * bit 0 SSP, bit 1 LE, bit 2 simultaneous LE + BR/EDR). */
+
+/* VBT_BR_LMP operations: link control between two controllers. */
+#define VBT_LMP_AU_RAND          0x01  /* rand[16]: link-key challenge */
+#define VBT_LMP_SRES             0x02  /* sres[4] */
+#define VBT_LMP_NOT_ACCEPTED     0x03  /* op reason */
+#define VBT_LMP_PAIR             0x04  /* ssp io oob authreq nonce[16] */
+#define VBT_LMP_PAIR_RSP         0x05  /* io oob authreq nonce[16] */
+#define VBT_LMP_CONFIRM          0x06  /* ok value[4] (passkey / PIN hash) */
+#define VBT_LMP_ENC              0x07  /* on */
+#define VBT_LMP_ENC_RSP          0x08  /* status on */
+#define VBT_LMP_ROLE             0x09  /* receiver's new role */
+#define VBT_LMP_MODE             0x0A  /* mode interval[2] */
 
 /* ================================================================
  *  BLE PHY identifiers (medium header phy field)

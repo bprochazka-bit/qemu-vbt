@@ -1,11 +1,13 @@
 #!/usr/bin/python3
-"""vbt-sim-bumble — everyday Bluetooth LE devices on the vbt medium.
+"""vbt-sim-bumble — everyday Bluetooth devices on the vbt medium.
 
 Plays one of a set of device profiles (a smart watch, a BLE keyboard or
-mouse, home sensors, a speaker) with Google's Bumble host stack, over a
-vbt_ll controller on the medium. The guests see an ordinary device: their
-stock BlueZ / Windows stacks scan it, connect, pair and use its GATT
-services; a keyboard really types and a mouse really moves.
+mouse, home sensors, a speaker or headphones) with Google's Bumble host
+stack, over a vbt_ll controller on the medium. The guests see an ordinary
+device: their stock BlueZ / Windows stacks scan it, connect, pair and use
+its GATT services; a keyboard really types and a mouse really moves. The
+speaker and headphones are dual-mode: Classic (BR/EDR) A2DP audio sinks
+that the guests pair and play audio to, plus their LE services.
 
     vbt-sim-bumble <medium-socket> --profile watch --node-id watch-1
 
@@ -43,8 +45,14 @@ PROFILES = {
     "thermometer":    ("Thermo Sensor",  0x0543, "temperature/humidity sensor: GATT + BTHome broadcasts"),
     "door-sensor":    ("Door Sensor",    0x0548, "door contact: opens/closes, broadcast as BTHome"),
     "motion-sensor":  ("Motion Sensor",  0x0541, "PIR motion: detections broadcast as BTHome"),
-    "speaker":        ("BT Speaker",     0x0841, "LE speaker: volume control, battery, device info"),
+    "speaker":        ("BT Speaker",     0x0841, "speaker: Classic A2DP audio sink; LE volume control, battery"),
+    "headphones":     ("BT Headphones",  0x0943, "headphones: Classic A2DP audio sink; LE battery"),
 }
+
+# Profiles that are also Classic (BR/EDR) devices: Class of Device, from
+# the Assigned Numbers (service classes Rendering + Audio; major class
+# Audio/Video; minor class Loudspeaker / Headphones).
+CLASSIC_COD = {"speaker": 0x240414, "headphones": 0x240418}
 
 # Advertising data types (Core Supplement, Part A).
 AD_FLAGS, AD_UUID16_INCOMPLETE, AD_NAME, AD_APPEARANCE, AD_SERVICE_DATA16 = \
@@ -244,6 +252,65 @@ class Sim:
         self.dev.add_service(VolumeControlService(volume_setting=128))
         self.adv_uuids = [0x1844, 0x180F]
 
+    def build_headphones(self):
+        self.add_common("HP-20")
+        self.adv_uuids = [0x180F]
+
+    # ---- Classic: A2DP sink (SDP record + AVDTP endpoint)
+    def a2dp_sink(self):
+        from bumble.a2dp import (A2DP_SBC_CODEC_TYPE, SbcMediaCodecInformation,
+                                 make_audio_sink_service_sdp_records)
+        from bumble.avdtp import AVDTP_AUDIO_MEDIA_TYPE, Listener, MediaCodecCapabilities
+        S = SbcMediaCodecInformation
+        caps = MediaCodecCapabilities(
+            media_type=AVDTP_AUDIO_MEDIA_TYPE, media_codec_type=A2DP_SBC_CODEC_TYPE,
+            media_codec_information=S(
+                sampling_frequency=S.SamplingFrequency.SF_48000 | S.SamplingFrequency.SF_44100
+                | S.SamplingFrequency.SF_32000 | S.SamplingFrequency.SF_16000,
+                channel_mode=S.ChannelMode.MONO | S.ChannelMode.DUAL_CHANNEL
+                | S.ChannelMode.STEREO | S.ChannelMode.JOINT_STEREO,
+                block_length=S.BlockLength.BL_4 | S.BlockLength.BL_8
+                | S.BlockLength.BL_12 | S.BlockLength.BL_16,
+                subbands=S.Subbands.S_4 | S.Subbands.S_8,
+                allocation_method=S.AllocationMethod.LOUDNESS | S.AllocationMethod.SNR,
+                minimum_bitpool_value=2, maximum_bitpool_value=53))
+        handle = 0x00010001
+        self.dev.sdp_service_records = {handle: make_audio_sink_service_sdp_records(handle)}
+        self.audio = {"packets": 0, "bytes": 0, "frames": 0, "since": None}
+
+        def on_rtp(packet):
+            a = self.audio
+            if a["since"] is None:
+                a["since"] = time.monotonic()
+                log("audio: stream started")
+            a["packets"] += 1
+            a["bytes"] += len(packet.payload)
+            if packet.payload:
+                a["frames"] += packet.payload[0] & 0x0F   # SBC frames in this packet
+
+        def on_avdtp(server):
+            log("A2DP: signalling channel open")
+            sink = server.add_sink(caps)
+            sink.on("rtp_packet", on_rtp)
+            sink.on("configuration", lambda: log("A2DP: configured", sink.configuration))
+            sink.on("start", lambda: log("A2DP: start"))
+            sink.on("suspend", lambda: log("A2DP: suspend"))
+            sink.on("close", lambda: log("A2DP: close"))
+        self.avdtp = Listener.for_device(self.dev, version=(1, 3))
+        self.avdtp.on("connection", on_avdtp)
+
+    async def audio_report(self):
+        """Log what is being played, every 10 s while audio flows."""
+        last = 0
+        while True:
+            await asyncio.sleep(10)
+            a = self.audio
+            if a["packets"] != last:
+                secs = time.monotonic() - a["since"]
+                log(f"audio: {a['packets']} packets, {a['frames']} SBC frames, "
+                    f"{a['bytes'] // 1024} KiB in {secs:.0f} s")
+                last = a["packets"]
+
     # ---- BTHome v2 broadcast (sensors): unencrypted, objects in id order
     def bthome(self):
         p = self.a.profile
@@ -356,7 +423,10 @@ async def run(args):
 
     rundir = tempfile.mkdtemp(prefix="vbt-sim-bumble-")
     h4 = os.path.join(rundir, "h4")
+    classic = args.profile in CLASSIC_COD and not args.le_only
     cmd = [args.controller, args.socket, "--node-id", args.node_id, "--h4-listen", h4]
+    if classic:
+        cmd.append("--bredr")
     if args.addr:
         cmd += ["--bdaddr", args.addr]
     log("starting", " ".join(cmd))
@@ -373,12 +443,16 @@ async def run(args):
             # GAP is added here rather than by Bumble, to carry the profile's
             # appearance (Bumble's own GAP service always says 0, "unknown").
             cfg = DeviceConfiguration(name=args.name, address=Address("C0:00:00:00:00:01"),
-                                      le_enabled=True, classic_enabled=False,
+                                      le_enabled=True, classic_enabled=classic,
                                       gap_service_enabled=False)
+            if classic:
+                cfg.class_of_device = CLASSIC_COD[args.profile]
             dev = Device.from_config_with_hci(cfg, t.source, t.sink)
             dev.add_service(GenericAccessService(args.name, PROFILES[args.profile][1]))
             sim = Sim(args, dev)
             sim.build()
+            if classic:
+                sim.a2dp_sink()
             io = PairingDelegate.IoCapability.NO_OUTPUT_NO_INPUT
             dev.pairing_config_factory = lambda _c: PairingConfig(
                 sc=True, mitm=False, bonding=True, delegate=PairingDelegate(io_capability=io),
@@ -398,8 +472,11 @@ async def run(args):
 
             await dev.power_on()
             await sim.advertise()
+            if classic:
+                await dev.set_discoverable(True)
+                await dev.set_connectable(True)
             log(f"{args.profile} '{args.name}' advertising as {dev.public_address} "
-                f"(node {args.node_id})")
+                f"(node {args.node_id}){'; Classic discoverable' if classic else ''}")
 
             tasks = [asyncio.create_task(sim.drift())]
             tasks += [asyncio.create_task(sim.notifier(c, p)) for c, p in sim.notify_chars]
@@ -407,6 +484,8 @@ async def run(args):
                 tasks.append(asyncio.create_task(sim.typist()))
             if args.profile == "mouse" and args.jiggle:
                 tasks.append(asyncio.create_task(sim.jiggler()))
+            if classic:
+                tasks.append(asyncio.create_task(sim.audio_report()))
 
             stop = asyncio.Event()
             signalled = []
@@ -445,8 +524,8 @@ async def run(args):
 def build_parser():
     ap = argparse.ArgumentParser(
         prog="vbt-sim-bumble",
-        description="Everyday Bluetooth LE device (watch, keyboard, mouse, "
-                    "sensor, speaker) on the vbt medium, played by Bumble")
+        description="Everyday Bluetooth device (watch, keyboard, mouse, sensor, "
+                    "speaker, headphones) on the vbt medium, played by Bumble")
     ap.add_argument("socket", help="path to the vbt-medium data socket")
     ap.add_argument("--profile", choices=list(PROFILES), default="watch",
                     help="; ".join(f"{k}: {v[2]}" for k, v in PROFILES.items()))
@@ -467,6 +546,8 @@ def build_parser():
     ap.add_argument("--type-every", type=float, default=60.0,
                     help="keyboard: seconds between typing --type-text")
     ap.add_argument("--jiggle", action="store_true", help="mouse: move the pointer now and then")
+    ap.add_argument("--le-only", action="store_true",
+                    help="speaker / headphones: LE only, no Classic (A2DP) side")
     ap.add_argument("--adv-interval", type=float, default=200.0,
                     help="advertising interval in ms")
     ap.add_argument("--controller", default="vbt-controller",

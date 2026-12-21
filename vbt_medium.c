@@ -187,6 +187,7 @@ static struct upstream_state upstream_state[MAX_UPSTREAMS];
  *  Global stats
  * ================================================================ */
 static uint64_t stat_adv_forwarded = 0;
+static uint64_t stat_br_forwarded = 0;
 static uint64_t stat_data_forwarded = 0;
 static uint64_t stat_dropped_model = 0;    /* propagation-model drops */
 static uint64_t stat_dropped_backpressure = 0;
@@ -642,12 +643,15 @@ static void forward_frame(int src_peer, struct vbt_frame_hdr *hdr,
         if (i != src_peer && peers[i].fd >= 0 && peers[i].is_monitor)
             deliver_to_peer(i, hdr, pdu, pdu_len, hdr->rssi);
 
-    if (hdr->ll_type == VBT_LL_ADV) {
+    if (hdr->ll_type == VBT_LL_ADV || hdr->ll_type == VBT_LL_BR) {
         /* Learn addresses and snoop CONNECT_IND. */
-        if (pdu_len >= 2 && (pdu[0] & VBT_ADV_PDU_TYPE_MASK) == VBT_CONNECT_IND)
+        if (hdr->ll_type == VBT_LL_ADV && pdu_len >= 2 &&
+            (pdu[0] & VBT_ADV_PDU_TYPE_MASK) == VBT_CONNECT_IND)
             observe_connect_ind(src_node, pdu, pdu_len);
 
-        /* Broadcast to every other node (+ bridges). */
+        /* Broadcast to every other node (+ bridges). Classic (BR) frames
+         * go the same way: each controller keeps the ones addressed to
+         * it, so links need no state here and cross bridges as is. */
         for (int i = 0; i < num_peers; i++) {
             if (i == src_peer || peers[i].fd < 0) continue;
             if (peers[i].node_idx < 0 && !peers[i].is_bridge) continue;
@@ -665,7 +669,8 @@ static void forward_frame(int src_peer, struct vbt_frame_hdr *hdr,
             }
             deliver_to_peer(i, hdr, pdu, pdu_len, rssi);
         }
-        stat_adv_forwarded++;
+        if (hdr->ll_type == VBT_LL_BR) stat_br_forwarded++;
+        else stat_adv_forwarded++;
         return;
     }
 
@@ -715,7 +720,7 @@ static void forward_frame(int src_peer, struct vbt_frame_hdr *hdr,
         }
         return;
     }
-    /* Unknown ll_type (e.g. reserved BR/EDR): ignore for now. */
+    /* Unknown ll_type (reserved): drop. */
 }
 
 /* ================================================================
@@ -1063,14 +1068,15 @@ static void ctl_dispatch(int cidx, const char *cmd)
         ctl_out(cidx,
             "OK uptime=%llds nodes=%d conns=%d monitors=%d adv_fwd=%llu "
             "data_fwd=%llu drop_model=%llu drop_bp=%llu conns_opened=%llu "
-            "conns_closed=%llu\n",
+            "conns_closed=%llu br_fwd=%llu\n",
             (long long)(time(NULL) - stat_start_time), online, aconns, monitors,
             (unsigned long long)stat_adv_forwarded,
             (unsigned long long)stat_data_forwarded,
             (unsigned long long)stat_dropped_model,
             (unsigned long long)stat_dropped_backpressure,
             (unsigned long long)stat_conns_opened,
-            (unsigned long long)stat_conns_closed);
+            (unsigned long long)stat_conns_closed,
+            (unsigned long long)stat_br_forwarded);
         return;
     }
 

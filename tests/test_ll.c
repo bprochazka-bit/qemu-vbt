@@ -63,6 +63,10 @@ static const uint8_t *find_evt(struct core *c, uint8_t evt_code,
 {
     size_t i = 0;
     while (i + 3 <= c->evt_len) {
+        if (c->evt[i] == 0x02 && i + 5 <= c->evt_len) {   /* skip ACL */
+            i += 5 + (c->evt[i + 3] | c->evt[i + 4] << 8);
+            continue;
+        }
         if (c->evt[i] != 0x04) break;           /* not an event packet */
         uint8_t code = c->evt[i + 1];
         uint8_t len = c->evt[i + 2];
@@ -131,7 +135,12 @@ static void test_addr_text(void)
 static const uint8_t *find_cc(struct core *c, uint16_t opcode, uint8_t *plen)
 {
     size_t i = 0;
-    while (i + 3 <= c->evt_len && c->evt[i] == 0x04) {
+    while (i + 3 <= c->evt_len) {
+        if (c->evt[i] == 0x02 && i + 5 <= c->evt_len) {   /* skip ACL */
+            i += 5 + (c->evt[i + 3] | c->evt[i + 4] << 8);
+            continue;
+        }
+        if (c->evt[i] != 0x04) break;
         uint8_t len = c->evt[i + 2];
         const uint8_t *q = c->evt + i + 3;
         if (c->evt[i + 1] == 0x0E && len >= 3 &&
@@ -229,10 +238,346 @@ static void test_bredr(void)
     vbt_ll_free(D.ll);
 }
 
+/* The n-th ACL packet a core handed its host (H4, type byte included). */
+static const uint8_t *find_acl(struct core *c, int nth, uint16_t *len)
+{
+    size_t i = 0;
+    while (i + 3 <= c->evt_len) {
+        if (c->evt[i] == 0x02) {
+            uint16_t l = (uint16_t)(c->evt[i + 3] | c->evt[i + 4] << 8);
+            if (nth-- == 0) { *len = l; return c->evt + i; }
+            i += 5 + l;
+        } else {
+            i += 3 + c->evt[i + 2];
+        }
+    }
+    return NULL;
+}
+
+static int count_evt(struct core *c, uint8_t code)
+{
+    size_t i = 0;
+    int k = 0;
+    while (i + 3 <= c->evt_len) {
+        if (c->evt[i] == 0x02) { i += 5 + (c->evt[i + 3] | c->evt[i + 4] << 8); continue; }
+        if (c->evt[i + 1] == code) k++;
+        i += 3 + c->evt[i + 2];
+    }
+    return k;
+}
+
+static uint32_t get32le(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 |
+           (uint32_t)p[3] << 24;
+}
+
+/* Address-only reply commands: bdaddr + extra parameter bytes. */
+static void cmd_addr(struct core *c, uint16_t op, const uint8_t *addr,
+                     const uint8_t *extra, uint8_t n)
+{
+    uint8_t b[64];
+    memcpy(b, addr, 6);
+    if (n) memcpy(b + 6, extra, n);
+    cmd(c, op, b, (uint8_t)(6 + n));
+}
+
+static void classic_setup(struct core *c, uint8_t ssp, const char *name,
+                          const uint8_t cod[3])
+{
+    uint8_t nm[248] = { 0 };
+    strncpy((char *)nm, name, 247);
+    vbt_ll_set_bredr(c->ll, true);
+    cmd(c, 0x0C03, NULL, 0);
+    cmd(c, 0x0C13, nm, 248);
+    cmd(c, 0x0C24, cod, 3);
+    cmd(c, 0x0C56, &ssp, 1);
+    uint8_t scan = 0x03;                      /* inquiry + page scan */
+    cmd(c, 0x0C1A, &scan, 1);
+    clear_evts(c);
+}
+
+/* Page B from A and let B's host accept; returns A's and B's handles. */
+static bool classic_connect(struct core *A, struct core *B, const uint8_t *b_addr,
+                            uint16_t *ha, uint16_t *hb)
+{
+    uint8_t pl, cc[13] = { 0 };
+    memcpy(cc, b_addr, 6);
+    cc[12] = 1;                               /* allow role switch */
+    clear_evts(A); clear_evts(B);
+    cmd(A, 0x0405, cc, 13);
+    const uint8_t *r = find_evt(B, 0x04, -1, &pl);
+    if (!r) return false;
+    uint8_t acc[7];
+    memcpy(acc, r, 6);
+    acc[6] = 0x01;                            /* stay peripheral */
+    cmd(B, 0x0409, acc, 7);
+    const uint8_t *ea = find_evt(A, 0x03, -1, &pl);
+    const uint8_t *eb = find_evt(B, 0x03, -1, &pl);
+    if (!ea || !eb || ea[0] || eb[0]) return false;
+    *ha = (uint16_t)(ea[1] | ea[2] << 8);
+    *hb = (uint16_t)(eb[1] | eb[2] << 8);
+    return true;
+}
+
+/* SSP from A's Authentication Requested to the end; io = IO capability.
+ * passkey_ok: what A's host types (for passkey entry), 1 = the right one. */
+static void classic_ssp(struct core *A, struct core *B, uint16_t ha,
+                        const uint8_t *a_addr, const uint8_t *b_addr,
+                        uint8_t io_a, uint8_t io_b, int passkey_ok)
+{
+    uint8_t pl, h2[2] = { (uint8_t)ha, (uint8_t)(ha >> 8) };
+    clear_evts(A); clear_evts(B);
+    cmd(A, 0x0411, h2, 2);
+    cmd_addr(A, 0x040C, b_addr, NULL, 0);            /* no key: pair */
+    uint8_t ioa[3] = { io_a, 0, 0x03 }, iob[3] = { io_b, 0, 0x02 };
+    cmd_addr(A, 0x042B, b_addr, ioa, 3);
+    cmd_addr(B, 0x042B, a_addr, iob, 3);
+    const uint8_t *ua = find_evt(A, 0x33, -1, &pl), *ub = find_evt(B, 0x33, -1, &pl);
+    if (ua && ub) {
+        cmd_addr(A, 0x042C, b_addr, NULL, 0);
+        cmd_addr(B, 0x042C, a_addr, NULL, 0);
+        return;
+    }
+    const uint8_t *nb = find_evt(B, 0x3B, -1, &pl);   /* B displays */
+    if (find_evt(A, 0x34, -1, &pl) && nb) {
+        uint32_t v = get32le(nb + 6) + (passkey_ok ? 0 : 1);
+        uint8_t pk[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
+        cmd_addr(A, 0x042E, b_addr, pk, 4);
+    }
+}
+
+static void test_classic(void)
+{
+    printf("[7] Classic between two dual-mode controllers\n");
+    uint8_t a_addr[6] = { 0x0a, 0, 0, 0, 0xbe, 0x02 };
+    uint8_t b_addr[6] = { 0x0b, 0, 0, 0, 0xbe, 0x02 };
+    struct core A = { .name = "pc" }, B = { .name = "speaker" };
+    struct vbt_ll_ops oa = { on_hci, on_pdu, &A }, ob = { on_hci, on_pdu, &B };
+    A.ll = vbt_ll_new(&oa, a_addr);
+    B.ll = vbt_ll_new(&ob, b_addr);
+    A.peer = &B; B.peer = &A;
+    uint8_t pl, one = 1, two = 2;
+    const uint8_t *r;
+    const uint8_t cod_pc[3] = { 0x0c, 0x01, 0x1c }, cod_spk[3] = { 0x14, 0x04, 0x24 };
+    classic_setup(&A, 1, "nxtest-pc", cod_pc);
+    classic_setup(&B, 1, "BT Speaker", cod_spk);
+    uint8_t eir[241] = { 0, 11, 0x09, 'B','T',' ','S','p','e','a','k','e','r' };
+    cmd(&B, 0x0C52, eir, 241);
+
+    /* Inquiry: extended results carry B's class and EIR. */
+    cmd(&A, 0x0C45, &two, 1);
+    clear_evts(&A);
+    vbt_ll_tick(A.ll, 1000); vbt_ll_tick(B.ll, 1000);
+    cmd(&A, 0x0401, (const uint8_t[]){ 0x33, 0x8b, 0x9e, 0x08, 0 }, 5);
+    r = find_evt(&A, 0x2F, -1, &pl);
+    check(r && pl == 255 && !memcmp(r + 1, b_addr, 6) && !memcmp(r + 9, cod_spk, 3)
+          && r[15 + 1] == 0x09 && !memcmp(r + 15 + 2, "BT Speaker", 10),
+          "inquiry finds the speaker: Extended Inquiry Result with class and EIR name");
+    vbt_ll_tick(A.ll, 1000 + 1300);
+    check(count_evt(&A, 0x2F) == 1, "a device answers once per inquiry");
+    vbt_ll_tick(A.ll, 1000 + 5200);
+    check(find_evt(&A, 0x01, -1, &pl) != NULL, "inquiry completes");
+    cmd(&A, 0x0C45, &one, 1);
+    clear_evts(&A);
+    cmd(&A, 0x0401, (const uint8_t[]){ 0x33, 0x8b, 0x9e, 0x08, 1 }, 5);
+    r = find_evt(&A, 0x22, -1, &pl);
+    check(r && (int8_t)r[14] == VBT_DEFAULT_RSSI && find_evt(&A, 0x01, -1, &pl),
+          "inquiry mode 1: Inquiry Result with RSSI; Num_Responses 1 ends it");
+    uint8_t iscan = 0x02;
+    cmd(&B, 0x0C1A, &iscan, 1);
+    clear_evts(&A);
+    cmd(&A, 0x0401, (const uint8_t[]){ 0x33, 0x8b, 0x9e, 0x01, 0 }, 5);
+    check(!find_evt(&A, 0x22, -1, &pl), "a device not inquiry-scanning stays hidden");
+    vbt_ll_tick(A.ll, 10000);
+    cmd(&B, 0x0C1A, (const uint8_t[]){ 3 }, 1);
+
+    /* Remote name. */
+    clear_evts(&A);
+    cmd(&A, 0x0419, (const uint8_t[]){ 0x0b, 0, 0, 0, 0xbe, 0x02, 1, 0, 0, 0 }, 10);
+    r = find_evt(&A, 0x07, -1, &pl);
+    check(r && r[0] == 0 && !memcmp(r + 1, b_addr, 6) && !strcmp((const char *)r + 7, "BT Speaker"),
+          "Remote Name Request returns the speaker's name");
+    r = find_evt(&A, 0x3D, -1, &pl);
+    check(r && (r[6] & 0x01), "... after Remote Host Supported Features (SSP)");
+
+    /* Page, accept. */
+    uint16_t ha = 0, hb = 0;
+    check(classic_connect(&A, &B, b_addr, &ha, &hb), "page + accept: Connection Complete on both sides");
+    r = find_evt(&B, 0x04, -1, &pl);
+    check(r && !memcmp(r, a_addr, 6) && !memcmp(r + 6, cod_pc, 3) && r[9] == 1,
+          "the speaker's host saw Connection Request with the PC's class");
+    clear_evts(&A);
+    uint8_t h2[3] = { (uint8_t)ha, (uint8_t)(ha >> 8), 1 };
+    cmd(&A, 0x041C, h2, 3);
+    r = find_evt(&A, 0x23, -1, &pl);
+    check(r && r[0] == 0 && r[3] == 1 && (r[5] & 0x01), "remote extended features page 1 shows the peer's SSP");
+    cmd(&A, 0x0809, h2, 2);
+    r = find_cc(&A, 0x0809, &pl);
+    check(r && r[3] == 0 && r[6] == 0, "the pager is central");
+
+    /* ACL: 800 bytes arrive as start + continuation. */
+    uint8_t big[800];
+    for (int i = 0; i < 800; i++) big[i] = (uint8_t)i;
+    uint8_t pkt[5 + 800] = { 0x02, (uint8_t)ha, (uint8_t)((ha >> 8) | 0x20), 0x20, 0x03 };
+    memcpy(pkt + 5, big, 800);
+    clear_evts(&A); clear_evts(&B);
+    vbt_ll_hci_from_host(A.ll, pkt, sizeof(pkt));
+    uint16_t l0 = 0, l1 = 0;
+    const uint8_t *p0 = find_acl(&B, 0, &l0), *p1 = find_acl(&B, 1, &l1);
+    check(p0 && p1 && l0 + l1 == 800 && (p0[2] >> 4) == 0x2 && (p1[2] >> 4) == 0x1 &&
+          ((p0[1] | p0[2] << 8) & 0x0fff) == hb && !memcmp(p0 + 5, big, l0) &&
+          !memcmp(p1 + 5, big + l0, l1),
+          "800-byte ACL packet arrives whole, as start + continuation fragments");
+    check(find_evt(&A, 0x13, -1, &pl) != NULL, "sender gets Number Of Completed Packets");
+
+    /* SSP, Just Works (DisplayYesNo vs NoInputNoOutput). */
+    classic_ssp(&A, &B, ha, a_addr, b_addr, 1, 3, 1);
+    const uint8_t *ka = find_evt(&A, 0x18, -1, &pl), *kb = find_evt(&B, 0x18, -1, &pl);
+    r = find_evt(&B, 0x32, -1, &pl);
+    check(r && r[6] == 1, "the speaker's host learns the PC's IO capability");
+    check(find_evt(&A, 0x36, -1, &pl) && find_evt(&A, 0x36, -1, &pl)[0] == 0 &&
+          find_evt(&B, 0x36, -1, &pl)[0] == 0, "Simple Pairing Complete (success) on both");
+    check(ka && kb && !memcmp(ka + 6, kb + 6, 16) && ka[22] == 4,
+          "both hosts get the same link key, type unauthenticated P-192");
+    r = find_evt(&A, 0x06, -1, &pl);
+    check(r && r[0] == 0 && !find_evt(&B, 0x06, -1, &pl),
+          "Authentication Complete only for the host that asked");
+    uint8_t key[16];
+    memcpy(key, ka + 6, 16);
+
+    clear_evts(&A); clear_evts(&B);
+    cmd(&A, 0x0413, h2, 3);
+    r = find_evt(&A, 0x08, -1, &pl);
+    const uint8_t *rb = find_evt(&B, 0x08, -1, &pl);
+    check(r && rb && r[0] == 0 && r[3] == 1 && rb[0] == 0 && rb[3] == 1,
+          "Set Connection Encryption: Encryption Change (on) on both sides");
+
+    /* Role switch. */
+    clear_evts(&A); clear_evts(&B);
+    uint8_t sw[7];
+    memcpy(sw, a_addr, 6); sw[6] = 0x00;          /* B asks to be central */
+    cmd(&B, 0x080B, sw, 7);
+    r = find_evt(&A, 0x12, -1, &pl);
+    rb = find_evt(&B, 0x12, -1, &pl);
+    check(r && rb && r[7] == 1 && rb[7] == 0, "Switch Role: Role Change on both sides");
+
+    /* Detach; reconnect and authenticate with the stored key. */
+    clear_evts(&A); clear_evts(&B);
+    cmd(&A, 0x0406, (const uint8_t[]){ (uint8_t)ha, (uint8_t)(ha >> 8), 0x13 }, 3);
+    r = find_evt(&B, 0x05, -1, &pl);
+    check(r && r[3] == 0x13 && find_evt(&A, 0x05, -1, &pl), "Disconnect: both sides see it, with the reason");
+    check(classic_connect(&A, &B, b_addr, &ha, &hb), "reconnect");
+    h2[0] = (uint8_t)ha; h2[1] = (uint8_t)(ha >> 8);
+    clear_evts(&A); clear_evts(&B);
+    cmd(&A, 0x0411, h2, 2);
+    cmd_addr(&A, 0x040B, b_addr, key, 16);
+    check(find_evt(&B, 0x17, -1, &pl) != NULL, "the challenged side asks its host for the key");
+    cmd_addr(&B, 0x040B, a_addr, key, 16);
+    r = find_evt(&A, 0x06, -1, &pl);
+    check(r && r[0] == 0 && !find_evt(&A, 0x31, -1, &pl), "same key: authenticated without pairing");
+    clear_evts(&A); clear_evts(&B);
+    cmd(&A, 0x0411, h2, 2);
+    cmd_addr(&A, 0x040B, b_addr, key, 16);
+    uint8_t bad[16];
+    memcpy(bad, key, 16); bad[0] ^= 1;
+    cmd_addr(&B, 0x040B, a_addr, bad, 16);
+    r = find_evt(&A, 0x06, -1, &pl);
+    check(r && r[0] == 0x05, "different keys: Authentication Failure");
+    clear_evts(&A); clear_evts(&B);
+    cmd(&A, 0x0411, h2, 2);
+    cmd_addr(&A, 0x040B, b_addr, key, 16);
+    cmd_addr(&B, 0x040C, a_addr, NULL, 0);
+    r = find_evt(&A, 0x06, -1, &pl);
+    check(r && r[0] == 0x06, "peer has no key: PIN or Key Missing");
+
+    /* Passkey entry: PC types what the speaker displays. */
+    classic_ssp(&A, &B, ha, a_addr, b_addr, 2, 0, 1);
+    ka = find_evt(&A, 0x18, -1, &pl);
+    r = find_evt(&A, 0x06, -1, &pl);
+    check(find_evt(&B, 0x3B, -1, &pl) && ka && ka[22] == 5 && r && r[0] == 0,
+          "passkey entry: right passkey pairs, authenticated key");
+    classic_ssp(&A, &B, ha, a_addr, b_addr, 2, 0, 0);
+    r = find_evt(&A, 0x06, -1, &pl);
+    check(r && r[0] == 0x05 && !find_evt(&A, 0x18, -1, &pl) && find_evt(&B, 0x36, -1, &pl)[0] == 0x05,
+          "wrong passkey: pairing fails on both sides, no key");
+
+    /* Numeric comparison, rejected on the speaker side. */
+    clear_evts(&A); clear_evts(&B);
+    cmd(&A, 0x0411, h2, 2);
+    cmd_addr(&A, 0x040C, b_addr, NULL, 0);
+    cmd_addr(&A, 0x042B, b_addr, (const uint8_t[]){ 1, 0, 3 }, 3);
+    cmd_addr(&B, 0x042B, a_addr, (const uint8_t[]){ 1, 0, 3 }, 3);
+    const uint8_t *ua = find_evt(&A, 0x33, -1, &pl), *ub = find_evt(&B, 0x33, -1, &pl);
+    check(ua && ub && get32le(ua + 6) == get32le(ub + 6) && get32le(ua + 6) < 1000000,
+          "numeric comparison: both hosts show the same 6-digit value");
+    cmd_addr(&A, 0x042C, b_addr, NULL, 0);
+    cmd_addr(&B, 0x042D, a_addr, NULL, 0);
+    r = find_evt(&A, 0x06, -1, &pl);
+    check(r && r[0] == 0x05, "one side says no: Authentication Failure");
+
+    /* Legacy PIN pairing (SSP off on the speaker). */
+    cmd(&A, 0x0406, (const uint8_t[]){ (uint8_t)ha, (uint8_t)(ha >> 8), 0x13 }, 3);
+    uint8_t zero = 0;
+    cmd(&B, 0x0C56, &zero, 1);
+    check(classic_connect(&A, &B, b_addr, &ha, &hb), "connect to a legacy (no SSP) device");
+    h2[0] = (uint8_t)ha; h2[1] = (uint8_t)(ha >> 8);
+    clear_evts(&A); clear_evts(&B);
+    cmd(&A, 0x0411, h2, 2);
+    cmd_addr(&A, 0x040C, b_addr, NULL, 0);
+    check(find_evt(&A, 0x16, -1, &pl) && !find_evt(&A, 0x31, -1, &pl),
+          "legacy device: PIN Code Request instead of IO capabilities");
+    uint8_t pin[17] = { 4, '0', '0', '0', '0' };
+    cmd_addr(&A, 0x040D, b_addr, pin, 17);
+    check(find_evt(&B, 0x16, -1, &pl) != NULL, "the other host is asked for the PIN too");
+    cmd_addr(&B, 0x040D, a_addr, pin, 17);
+    ka = find_evt(&A, 0x18, -1, &pl); kb = find_evt(&B, 0x18, -1, &pl);
+    r = find_evt(&A, 0x06, -1, &pl);
+    check(ka && kb && !memcmp(ka + 6, kb + 6, 16) && ka[22] == 0 && r && r[0] == 0,
+          "same PIN: combination key on both, authenticated");
+
+    /* Reject; page scan off; accept timeout. */
+    cmd(&A, 0x0406, (const uint8_t[]){ (uint8_t)ha, (uint8_t)(ha >> 8), 0x13 }, 3);
+    clear_evts(&A); clear_evts(&B);
+    uint8_t cc[13] = { 0 };
+    memcpy(cc, b_addr, 6);
+    cmd(&A, 0x0405, cc, 13);
+    uint8_t rej[7];
+    memcpy(rej, a_addr, 6); rej[6] = 0x0f;
+    cmd(&B, 0x040A, rej, 7);
+    r = find_evt(&A, 0x03, -1, &pl);
+    check(r && r[0] == 0x0f && find_evt(&B, 0x03, -1, &pl)[0] == 0x0f,
+          "Reject Connection Request: both get Connection Complete with the reason");
+    clear_evts(&A); clear_evts(&B);
+    vbt_ll_tick(A.ll, 20000); vbt_ll_tick(B.ll, 20000);
+    cmd(&A, 0x0405, cc, 13);
+    vbt_ll_tick(B.ll, 26000); vbt_ll_tick(A.ll, 26000);
+    r = find_evt(&A, 0x03, -1, &pl);
+    check(r && r[0] == 0x10 && find_evt(&B, 0x03, -1, &pl)[0] == 0x10,
+          "host never answers: Connection Accept Timeout on both");
+    cmd(&B, 0x0C1A, &zero, 1);
+    clear_evts(&A); clear_evts(&B);
+    cmd(&A, 0x0405, cc, 13);
+    check(!find_evt(&B, 0x04, -1, &pl), "page scan off: no Connection Request");
+    vbt_ll_tick(A.ll, 32000);
+    r = find_evt(&A, 0x03, -1, &pl);
+    check(r && r[0] == 0x04, "... and the pager gets Page Timeout");
+
+    /* An LE-only controller ignores Classic traffic. */
+    vbt_ll_set_bredr(B.ll, false);
+    cmd(&B, 0x0C1A, (const uint8_t[]){ 3 }, 1);
+    clear_evts(&B);
+    cmd(&A, 0x0405, cc, 13);
+    check(B.evt_len == 0 || !find_evt(&B, 0x04, -1, &pl), "LE-only controller ignores pages");
+    vbt_ll_free(A.ll);
+    vbt_ll_free(B.ll);
+}
+
 int main(void)
 {
     test_addr_text();
     test_bredr();
+    test_classic();
 
     uint8_t addr_p[6] = { 0xAA, 0, 0, 0, 0, 0x01 };
     uint8_t addr_c[6] = { 0xAA, 0, 0, 0, 0, 0x02 };

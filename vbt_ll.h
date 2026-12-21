@@ -65,8 +65,9 @@ void vbt_ll_pdu_from_medium(struct vbt_ll *ll, const struct vbt_frame_hdr *hdr,
 void vbt_ll_tick(struct vbt_ll *ll, uint64_t now_ms);
 
 /* Report and accept BR/EDR (Classic) too, as dual-mode dongles do. Off by
- * default (LE-only). Classic has no peers on the medium yet: inquiries
- * find nothing and pages time out. Set before the host's first command. */
+ * default (LE-only). Dual-mode cores on one medium inquire, page, pair
+ * and carry ACL between them (Classic frames; LE-only cores ignore them).
+ * Set before the host's first command. */
 void vbt_ll_set_bredr(struct vbt_ll *ll, bool on);
 
 /* The controller's current public address (for logging/registration). */

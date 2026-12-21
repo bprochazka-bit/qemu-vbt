@@ -15,7 +15,10 @@ Usage:
     python3 scripts/medium_dump.py /tmp/vbt.sock
     python3 scripts/medium_dump.py /tmp/vbt.sock -v            # + hex dump
     python3 scripts/medium_dump.py /tmp/vbt.sock -w capture.pcap
-    python3 scripts/medium_dump.py /tmp/vbt.sock --filter data # adv|data|all
+    python3 scripts/medium_dump.py /tmp/vbt.sock --filter data # adv|data|br|all
+
+Classic (BR/EDR) traffic between dual-mode controllers is decoded in the
+text output but left out of the pcap, which is LE Link Layer only.
 
 Open the pcap in Wireshark (it dissects LE LL, ATT/GATT, and SMP natively).
 """
@@ -36,7 +39,14 @@ HDR_FMT = '<I H H I I I I 6s B B B B b b H 6s'   # 44 bytes
 HDR_SIZE = struct.calcsize(HDR_FMT)
 assert HDR_SIZE == 44, HDR_SIZE
 
-LL_ADV, LL_DATA = 0x01, 0x02
+LL_ADV, LL_DATA, LL_BR = 0x01, 0x02, 0x10
+
+# Classic (ll_type LL_BR) message and LMP names, from vbt.h.
+BR_TYPES = {1: "INQUIRY", 2: "INQUIRY_RSP", 3: "PAGE", 4: "PAGE_RSP",
+            5: "NAME_REQ", 6: "NAME_RSP", 7: "DETACH", 8: "ACL", 9: "LMP"}
+BR_LMP = {1: "au_rand", 2: "sres", 3: "not_accepted", 4: "pair", 5: "pair_rsp",
+          6: "confirm", 7: "enc", 8: "enc_rsp", 9: "role", 10: "mode",
+          11: "auth_done"}
 
 ADV_PDU = {
     0x00: "ADV_IND", 0x01: "ADV_DIRECT_IND", 0x02: "ADV_NONCONN_IND",
@@ -226,6 +236,36 @@ def make_hello(node_id):
     return struct.pack('!I', len(payload)) + payload
 
 
+def decode_br(pdu):
+    """One-line summary of a Classic message (see vbt.h)."""
+    if len(pdu) < 7:
+        return "BR (short)"
+    t, dst, body = pdu[0], mac(pdu[1:7]), pdu[7:]
+    name = BR_TYPES.get(t, f"0x{t:02x}")
+    if t == 1:
+        return f"BR {name} lap={body[2::-1].hex() if len(body) >= 3 else '?'}"
+    if t == 2 and len(body) >= 3:
+        return f"BR {name} -> {dst} cod=0x{int.from_bytes(body[:3], 'little'):06x}"
+    if t == 3 and len(body) >= 3:
+        return f"BR {name} -> {dst} cod=0x{int.from_bytes(body[:3], 'little'):06x}"
+    if t == 4 and body:
+        return f"BR {name} -> {dst} status=0x{body[0]:02x}"
+    if t == 6 and len(body) > 1:
+        nm = body[1:].split(b"\x00")[0].decode("utf-8", "replace")
+        return f"BR {name} -> {dst} name={nm!r}"
+    if t == 7 and body:
+        return f"BR {name} -> {dst} reason=0x{body[0]:02x}"
+    if t == 8 and body:
+        d = body[1:]
+        if body[0] and len(d) >= 4:
+            ln, cid = struct.unpack_from("<HH", d)
+            return f"BR {name} -> {dst} L2CAP len={ln} cid=0x{cid:04x}"
+        return f"BR {name} -> {dst} cont len={len(d)}"
+    if t == 9 and body:
+        return f"BR {name} -> {dst} {BR_LMP.get(body[0], hex(body[0]))}"
+    return f"BR {name} -> {dst}"
+
+
 def main():
     ap = argparse.ArgumentParser(description="Tap and decode the vbt medium")
     ap.add_argument("socket", help="path to the vbt-medium data socket")
@@ -233,7 +273,7 @@ def main():
     ap.add_argument("-w", "--pcap", metavar="FILE",
                     help="write a Wireshark pcap ('-' for stdout, e.g. | wireshark -k -i -)")
     ap.add_argument("--node-id", default="dump", help="tap identity (default: dump)")
-    ap.add_argument("--filter", choices=["adv", "data", "all"], default="all",
+    ap.add_argument("--filter", choices=["adv", "data", "br", "all"], default="all",
                     help="only show advertising, only connection data, or all")
     args = ap.parse_args()
 
@@ -284,10 +324,12 @@ def main():
                     continue
                 pdu = msg[HDR_SIZE:HDR_SIZE + pdu_len]
 
-                kind = "ADV" if ll_type == LL_ADV else "DATA"
+                kind = {LL_ADV: "ADV", LL_DATA: "DATA", LL_BR: "BR"}.get(ll_type, "?")
                 if args.filter == "adv" and ll_type != LL_ADV:
                     continue
                 if args.filter == "data" and ll_type != LL_DATA:
+                    continue
+                if args.filter == "br" and ll_type != LL_BR:
                     continue
 
                 n += 1
@@ -295,19 +337,24 @@ def main():
                     summary = decode_adv(pdu)
                 elif ll_type == LL_DATA:
                     summary = decode_data(pdu)
+                elif ll_type == LL_BR:
+                    summary = decode_br(pdu)
                 else:
                     summary = f"ll_type=0x{ll_type:02x}"
 
                 phys = {1: "1M", 2: "2M", 3: "coded-s8", 4: "coded-s2"}.get(phy, str(phy))
                 ts = time.strftime("%H:%M:%S")
                 aas = "adv" if aa == VBT_ADV_AA else f"0x{aa:08x}"
-                print(f"[{ts}] #{n:<5d} {kind:<4s} ch={channel:<2d}"
-                      f"({chan_freq(channel)}MHz) {phys:<4s} aa={aas:<10s} "
+                where = ("Classic        " if ll_type == LL_BR else
+                         f"ch={channel:<2d}({chan_freq(channel)}MHz) {phys:<4s}")
+                print(f"[{ts}] #{n:<5d} {kind:<4s} {where} aa={aas:<10s} "
                       f"tx={mac(tx_addr)} rssi={rssi}dBm  {summary}")
                 if args.verbose:
                     print(f"           pdu[{pdu_len}]: {hexs(pdu)}")
 
-                if pcap:
+                # The pcap is LE Link Layer: Classic has no place in it, as
+                # an LE sniffer wouldn't see it either.
+                if pcap and ll_type in (LL_ADV, LL_DATA):
                     pcap.write(aa, pdu)
     except KeyboardInterrupt:
         print(f"\n{n} PDUs captured")

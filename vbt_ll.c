@@ -124,29 +124,40 @@
 #define LE_ACL_MTU                    251
 #define LE_ACL_PKTS                   8
 
-/* Classic (BR/EDR) controller settings the host writes and reads back.
- * There is no Classic radio behind them yet: inquiries find nobody and
- * pages time out, as in a room with no Classic devices. */
+/* Classic (BR/EDR) settings the host writes and reads back, and the
+ * inquiry, pages and name requests under way. */
 #define BR_JOBS 4
+#define BR_INCOMING 4
+#define BR_INQ_SEEN 32
 struct bredr_state {
     uint8_t  local_name[248];
     uint8_t  class_of_device[3];
     uint8_t  scan_enable, auth_enable, pin_type, inquiry_mode;
     uint8_t  inq_scan_type, page_scan_type, ssp_mode, afh_mode;
-    uint8_t  err_data_reporting, le_host, simul_host, num_iac;
-    uint8_t  iac_lap[3];
+    uint8_t  err_data_reporting, le_host, simul_host, num_iac, sc_host;
+    uint8_t  iac_lap[2][3];
     uint8_t  eir_fec, eir[240];
     uint16_t page_timeout, conn_accept_timeout, voice_setting, link_policy;
     uint16_t page_scan_interval, page_scan_window;
     uint16_t inq_scan_interval, inq_scan_window;
     bool     inquiry_active;
-    uint64_t inquiry_end_ms;
-    struct {
+    uint64_t inquiry_end_ms, inq_next_ms;
+    uint8_t  inq_lap[3], inq_max, inq_seen_n;
+    uint8_t  inq_seen[BR_INQ_SEEN][6];
+    struct {                      /* our pages and name requests */
         bool     active;
         uint8_t  kind;            /* BR_JOB_CONN / BR_JOB_NAME */
         uint8_t  addr[6];
+        uint32_t link;
         uint64_t due_ms;
     } jobs[BR_JOBS];
+    struct {                      /* pages to us the host hasn't answered */
+        bool     active;
+        uint8_t  addr[6];
+        uint32_t link;
+        uint8_t  feats, allow_switch;
+        uint64_t due_ms;
+    } incoming[BR_INCOMING];
 };
 
 enum ll_state {
@@ -165,6 +176,23 @@ struct ll_conn {
     uint8_t     peer_addr_type;
     bool        encrypting;
     bool        encrypted;
+
+    /* Classic links (br): access_addr holds the link id. */
+    bool        br;
+    uint8_t     peer_feats;      /* peer host features (ext. page 1) */
+    uint8_t     mode;            /* 0 active, 2 sniff */
+    uint16_t    link_policy, pkt_type, lsto, flush_to;
+    uint8_t     key[16];         /* link key in use */
+    bool        key_set, authed;
+    bool        host_auth;       /* our host awaits Authentication Complete */
+    uint8_t     sec;             /* SEC_* transaction state */
+    bool        sec_initiator;
+    uint8_t     method;          /* PAIR_* association model */
+    uint8_t     io[3], peer_io[3];          /* IO cap, OOB, auth req */
+    uint8_t     nonce[16], peer_nonce[16];
+    uint8_t     au_rand[16];
+    bool        local_done, local_ok, peer_done, peer_ok;
+    uint32_t    local_val, peer_val;
 };
 
 struct vbt_ll {
@@ -238,7 +266,8 @@ static struct ll_conn *conn_by_handle(struct vbt_ll *ll, uint16_t h)
 static struct ll_conn *conn_by_aa(struct vbt_ll *ll, uint32_t aa)
 {
     for (int i = 0; i < VBT_LL_MAX_CONN; i++)
-        if (ll->conns[i].active && ll->conns[i].access_addr == aa)
+        if (ll->conns[i].active && !ll->conns[i].br &&
+            ll->conns[i].access_addr == aa)
             return &ll->conns[i];
     return NULL;
 }
@@ -564,6 +593,9 @@ static void acl_to_host(struct vbt_ll *ll, uint16_t handle,
     send_hci(ll, p, 5 + l2len);
 }
 
+static void br_acl_tx(struct vbt_ll *ll, struct ll_conn *c, uint8_t pb,
+                      const uint8_t *d, uint16_t n);
+
 static void handle_acl_from_host(struct vbt_ll *ll, const uint8_t *pkt,
                                  size_t len)
 {
@@ -575,6 +607,11 @@ static void handle_acl_from_host(struct vbt_ll *ll, const uint8_t *pkt,
 
     struct ll_conn *c = conn_by_handle(ll, handle);
     if (!c) return;
+    if (c->br) {
+        br_acl_tx(ll, c, (uint8_t)((hf >> 12) & 0x3), pkt + 5, dlen);
+        evt_num_completed(ll, handle, 1);
+        return;
+    }
 
     /* Wrap the L2CAP payload in one LL data PDU (LLID = start). The
      * virtual medium is reliable and point-to-point, so no 27-byte
@@ -683,10 +720,16 @@ static void handle_le_create_conn(struct vbt_ll *ll, const uint8_t *params,
  *  a radio whose features say "LE only" (seen with bthusb.sys: it reads
  *  the features and sends nothing more). With bredr on, the controller
  *  reports Classic support and keeps every Classic setting the host
- *  writes, so host init completes on Windows and BlueZ. There is no
- *  Classic radio on the medium yet: inquiries end with no results, and
- *  pages and name requests fail with Page Timeout after the host's page
- *  timeout, as when no Classic device is in range. LE is unaffected.
+ *  writes, so host init completes on Windows and BlueZ.
+ *
+ *  Dual-mode controllers on one medium also talk Classic to each other
+ *  (VBT_LL_BR frames, see vbt.h): inquiry (standard, RSSI and extended
+ *  results), page / accept / reject, remote name, ACL links with
+ *  fragmentation, role switch, sniff, and security: link-key
+ *  authentication, Secure Simple Pairing (Just Works, numeric comparison,
+ *  passkey entry), legacy PIN pairing and encryption. As for LE, the
+ *  security is modelled, not cryptographic: the medium is trusted. A
+ *  device nobody answers for still ends in Page Timeout. No SCO/eSCO.
  * ================================================================ */
 #define BR_ACL_MTU                    1021
 
@@ -701,12 +744,67 @@ static const uint8_t BREDR_FEATURES_P0[8] = {
 };
 
 #define EVT_INQUIRY_COMPLETE          0x01
+#define EVT_INQUIRY_RESULT            0x02
 #define EVT_CONN_COMPLETE             0x03
+#define EVT_CONN_REQUEST              0x04
+#define EVT_AUTH_COMPLETE             0x06
 #define EVT_REMOTE_NAME_REQ_COMPLETE  0x07
+#define EVT_READ_REMOTE_FEATURES_CMPL 0x0B
+#define EVT_QOS_SETUP_COMPLETE        0x0D
+#define EVT_ROLE_CHANGE               0x12
+#define EVT_MODE_CHANGE               0x14
+#define EVT_PIN_CODE_REQUEST          0x16
+#define EVT_LINK_KEY_REQUEST          0x17
+#define EVT_LINK_KEY_NOTIFICATION     0x18
+#define EVT_READ_CLOCK_OFFSET_CMPL    0x1C
+#define EVT_CONN_PKT_TYPE_CHANGED     0x1D
+#define EVT_INQUIRY_RESULT_RSSI       0x22
+#define EVT_READ_REMOTE_EXT_FEAT_CMPL 0x23
+#define EVT_EXT_INQUIRY_RESULT        0x2F
+#define EVT_IO_CAP_REQUEST            0x31
+#define EVT_IO_CAP_RESPONSE           0x32
+#define EVT_USER_CONFIRM_REQUEST      0x33
+#define EVT_USER_PASSKEY_REQUEST      0x34
+#define EVT_SIMPLE_PAIRING_COMPLETE   0x36
+#define EVT_USER_PASSKEY_NOTIFICATION 0x3B
+#define EVT_REMOTE_HOST_FEATURES      0x3D
 #define HCI_PAGE_TIMEOUT              0x04
+#define HCI_AUTH_FAILURE              0x05
+#define HCI_KEY_MISSING               0x06
+#define HCI_CONN_EXISTS               0x0B
 #define HCI_CMD_DISALLOWED            0x0C
+#define HCI_LIMITED_RESOURCES         0x0D
+#define HCI_ACCEPT_TIMEOUT            0x10
+#define HCI_UNSUPPORTED_FEATURE       0x11
+#define HCI_INVALID_PARAMS            0x12
+#define HCI_POWER_OFF                 0x15
+#define HCI_PAIRING_NOT_ALLOWED       0x18
+#define HCI_LMP_COLLISION             0x23
+#define HCI_SSP_NOT_SUPPORTED         0x37
+
+/* One medium frame holds at most this much of an ACL packet; longer
+ * packets go as several frames, delivered as start + continuations. */
+#define BR_ACL_CHUNK  (VBT_MAX_PDU_SIZE - VBT_BR_HDR - 1)
+#define BR_INQUIRY_REPEAT_MS          1280
+#define BR_GIAC                       0x9e8b33u
 
 enum { BR_JOB_CONN = 1, BR_JOB_NAME = 2 };
+
+/* Security transaction on one link (ll_conn.sec). */
+enum {
+    SEC_IDLE = 0,
+    SEC_KEY_REQ,        /* we asked our host for the link key (initiator) */
+    SEC_WAIT_SRES,      /* challenge sent, waiting for the answer */
+    SEC_RESP_KEY_REQ,   /* peer challenged us; our host has the key req */
+    SEC_WAIT_RESULT,    /* answered a challenge, waiting for the verdict */
+    SEC_IOCAP_REQ,      /* our host has an IO Capability Request */
+    SEC_WAIT_PAIR_RSP,  /* sent our IO capabilities, waiting for theirs */
+    SEC_USER,           /* confirm / passkey / PIN from both hosts */
+};
+enum { PAIR_NC = 0, PAIR_PASSKEY, PAIR_LEGACY };
+#define VBT_LMP_AUTH_DONE 0x0B   /* status: verdict on a challenge */
+
+static const uint8_t ZERO6[6];
 
 static void bredr_defaults(struct vbt_ll *ll)
 {
@@ -720,18 +818,25 @@ static void bredr_defaults(struct vbt_ll *ll)
     b->inq_scan_interval = 0x1000;
     b->inq_scan_window = 0x0012;
     b->num_iac = 1;
-    b->iac_lap[0] = 0x33; b->iac_lap[1] = 0x8b; b->iac_lap[2] = 0x9e; /* GIAC */
+    b->iac_lap[0][0] = 0x33; b->iac_lap[0][1] = 0x8b; b->iac_lap[0][2] = 0x9e;
 }
 
 /* Supported Commands bits (octet, bit) for everything bredr_command()
- * answers, from the Core spec table. */
+ * answers, from the Core spec table (checked against Bumble's). */
 static void bredr_supported_commands(uint8_t *c)
 {
-    c[0]  |= (1u<<0)|(1u<<1)|(1u<<4)|(1u<<7); /* Inquiry, Inquiry Cancel,
-                                    Create Connection, Create Conn Cancel */
-    c[1]  |= (1u<<0)|(1u<<1);       /* Accept / Reject Connection Request */
-    c[2]  |= (1u<<3)|(1u<<4);       /* Remote Name Request (+ Cancel) */
-    c[5]  |= (1u<<3)|(1u<<4);       /* Read/Write Default Link Policy */
+    c[0]  |= (1u<<0)|(1u<<1)|(1u<<4)|(1u<<5)|(1u<<7); /* Inquiry, Inquiry
+                    Cancel, Create Connection, Disconnect, Create Conn Cancel */
+    c[1]  |= 0xff;   /* Accept / Reject Connection Request, Link Key and PIN
+                      * (Negative) Replies, Change Packet Type, Auth Req */
+    c[2]  |= (1u<<0)|(1u<<3)|(1u<<4)|(1u<<5)|(1u<<6)|(1u<<7);
+             /* Set Connection Encryption, Remote Name Request (+ Cancel),
+              * Read Remote Supported / Extended Features / Version */
+    c[3]  |= 1u << 0;                  /* Read Clock Offset */
+    c[4]  |= (1u<<2)|(1u<<3)|(1u<<6)|(1u<<7); /* Sniff, Exit Sniff, QoS
+                                                 Setup, Role Discovery */
+    c[5]  |= 0x1f;   /* Switch Role, Read/Write Link Policy, Read/Write
+                      * Default Link Policy */
     c[6]  |= (1u<<0)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<6)|(1u<<7);
              /* Set Event Filter, Read/Write PIN Type, Read/Write/Delete
               * Stored Link Key */
@@ -740,21 +845,26 @@ static void bredr_supported_commands(uint8_t *c)
                       * Enable */
     c[8]  |= 0x3f;   /* Read/Write Page Scan Activity, Inquiry Scan
                       * Activity, Authentication Enable */
-    c[9]  |= 0x0f;   /* Read/Write Class of Device, Voice Setting */
+    c[9]  |= 0x3f;   /* Read/Write Class of Device, Voice Setting,
+                      * Automatic Flush Timeout */
     c[10] |= (1u<<5)|(1u<<6)|(1u<<7);  /* Set Controller To Host Flow
                       * Control, Host Buffer Size, Host Num Completed Pkts */
-    c[11] |= (1u<<2)|(1u<<3)|(1u<<4);  /* Read Num Supported IAC, Read /
-                                          Write Current IAC LAP */
+    c[11] |= 0x1f;   /* Read/Write Link Supervision Timeout, Read Num
+                      * Supported IAC, Read / Write Current IAC LAP */
     c[12] |= (1u<<4)|(1u<<5)|(1u<<6)|(1u<<7); /* Inquiry Scan Type,
                                                  Inquiry Mode */
     c[13] |= 0x0f;   /* Page Scan Type, AFH Channel Assessment Mode */
     c[14] |= 1u << 6;                  /* Read Local Extended Features */
-    c[17] |= (1u<<0)|(1u<<1)|(1u<<4)|(1u<<5)|(1u<<7);
-             /* Read/Write EIR, Read/Write Simple Pairing Mode, Read
-              * Inquiry Response TX Power */
-    c[18] |= (1u<<0)|(1u<<1)|(1u<<2); /* Write Inquiry TX Power, Read /
-                                         Write Default Erroneous Data Rep */
-    c[20] |= 1u << 4;                  /* Read Encryption Key Size */
+    c[15] |= 1u << 4;                  /* Read Link Quality */
+    c[17] |= (1u<<0)|(1u<<1)|(1u<<4)|(1u<<5)|(1u<<6);
+             /* Read/Write EIR, Sniff Subrating, Read/Write Simple
+              * Pairing Mode */
+    c[18] |= 0x0f | (1u<<7);  /* Read Inquiry Response TX Power, Write
+             * Inquiry TX Power, Read/Write Default Erroneous Data
+             * Reporting, IO Capability Request Reply */
+    c[19] |= 0x0f;   /* User Confirmation / Passkey (Negative) Replies */
+    c[20] |= (1u<<3)|(1u<<4);  /* IO Capability Request Negative Reply,
+                                  Read Encryption Key Size */
     c[24] |= (1u<<5)|(1u<<6);          /* Read/Write LE Host Supported */
 }
 
@@ -769,13 +879,179 @@ static void bredr_event(struct vbt_ll *ll, uint8_t code, const uint8_t *p,
     send_hci(ll, buf, 3 + n);
 }
 
-static bool bredr_add_job(struct vbt_ll *ll, uint8_t kind, const uint8_t *addr)
+static void put32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static uint32_t get32(const uint8_t *p)
+{
+    return (uint32_t)p[0] | (uint32_t)p[1] << 8 |
+           (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24;
+}
+
+/* Events that carry just the peer's address. */
+static void evt_addr(struct vbt_ll *ll, uint8_t code, const uint8_t *addr)
+{
+    bredr_event(ll, code, addr, 6);
+}
+
+static void evt_handle(struct vbt_ll *ll, uint8_t code, uint8_t status,
+                       uint16_t h)
+{
+    uint8_t e[3] = { status, (uint8_t)h, (uint8_t)(h >> 8) };
+    bredr_event(ll, code, e, 3);
+}
+
+static void evt_conn_complete(struct vbt_ll *ll, uint8_t status, uint16_t h,
+                              const uint8_t *addr)
+{
+    uint8_t e[11] = { status, (uint8_t)h, (uint8_t)(h >> 8) };
+    memcpy(e + 3, addr, 6);
+    e[9] = 0x01;                      /* ACL */
+    e[10] = 0x00;                     /* not encrypted */
+    bredr_event(ll, EVT_CONN_COMPLETE, e, sizeof(e));
+}
+
+static void evt_role_change(struct vbt_ll *ll, const uint8_t *addr,
+                            uint8_t role)
+{
+    uint8_t e[8] = { HCI_SUCCESS };
+    memcpy(e + 1, addr, 6);
+    e[7] = role;
+    bredr_event(ll, EVT_ROLE_CHANGE, e, sizeof(e));
+}
+
+static void evt_enc_change(struct vbt_ll *ll, uint8_t status, uint16_t h,
+                           uint8_t on)
+{
+    uint8_t e[4] = { status, (uint8_t)h, (uint8_t)(h >> 8), on };
+    bredr_event(ll, EVT_ENCRYPT_CHANGE, e, sizeof(e));
+}
+
+static void evt_mode_change(struct vbt_ll *ll, uint16_t h, uint8_t mode,
+                            uint16_t interval)
+{
+    uint8_t e[6] = { HCI_SUCCESS, (uint8_t)h, (uint8_t)(h >> 8), mode,
+                     (uint8_t)interval, (uint8_t)(interval >> 8) };
+    bredr_event(ll, EVT_MODE_CHANGE, e, sizeof(e));
+}
+
+static void evt_spc(struct vbt_ll *ll, uint8_t status, const uint8_t *addr)
+{
+    uint8_t e[7] = { status };
+    memcpy(e + 1, addr, 6);
+    bredr_event(ll, EVT_SIMPLE_PAIRING_COMPLETE, e, sizeof(e));
+}
+
+/* A stable mix both controllers compute alike, for link keys, challenge
+ * answers and comparison values. Not cryptography: the medium is trusted
+ * (FNV-1a, then SplitMix64 per 8 output bytes). */
+static void br_hash(uint8_t *out, size_t outlen, uint8_t tag,
+                    const uint8_t *a, size_t an, const uint8_t *b, size_t bn)
+{
+    uint64_t h = 0xcbf29ce484222325ull ^ tag;
+    for (size_t i = 0; i < an; i++) { h ^= a[i]; h *= 0x100000001b3ull; }
+    for (size_t i = 0; i < bn; i++) { h ^= b[i]; h *= 0x100000001b3ull; }
+    for (size_t o = 0; o < outlen; o += 8) {
+        uint64_t z = (h += 0x9e3779b97f4a7c15ull);
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ull;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebull;
+        z ^= z >> 31;
+        for (size_t k = 0; k < 8 && o + k < outlen; k++)
+            out[o + k] = (uint8_t)(z >> (8 * k));
+    }
+}
+
+static void br_random(struct vbt_ll *ll, uint8_t *out, size_t n)
+{
+    for (size_t i = 0; i < n; i += 4) {
+        uint32_t r = ll_rand32(ll);
+        for (size_t k = 0; k < 4 && i + k < n; k++)
+            out[i + k] = (uint8_t)(r >> (8 * k));
+    }
+}
+
+/* Our host's features (extended features page 1) as peers see them. */
+static uint8_t br_host_feats(const struct vbt_ll *ll)
+{
+    return (uint8_t)((ll->br.ssp_mode ? 0x01 : 0) | (ll->br.le_host ? 0x02 : 0) |
+                     (ll->br.simul_host ? 0x04 : 0));
+}
+
+static void br_send(struct vbt_ll *ll, uint8_t type, const uint8_t *dst,
+                    uint32_t link, const uint8_t *body, size_t n)
+{
+    uint8_t pdu[VBT_MAX_PDU_SIZE];
+    struct vbt_frame_hdr h;
+    if (VBT_BR_HDR + n > sizeof(pdu)) return;
+    pdu[0] = type;
+    memcpy(pdu + 1, dst, 6);
+    if (n) memcpy(pdu + VBT_BR_HDR, body, n);
+    fill_hdr(ll, &h, VBT_LL_BR, link, 0, ll->public_addr, 0,
+             (uint16_t)(VBT_BR_HDR + n));
+    if (ll->ops.pdu_to_medium)
+        ll->ops.pdu_to_medium(ll->ops.ctx, &h, pdu, VBT_BR_HDR + n);
+}
+
+static void br_lmp(struct vbt_ll *ll, struct ll_conn *c, uint8_t op,
+                   const uint8_t *p, size_t n)
+{
+    uint8_t b[1 + 32];
+    if (n > 32) return;
+    b[0] = op;
+    if (n) memcpy(b + 1, p, n);
+    br_send(ll, VBT_BR_LMP, c->peer_addr, c->access_addr, b, 1 + n);
+}
+
+/* The Classic link to addr (and with this link id, unless 0). */
+static struct ll_conn *br_conn(struct vbt_ll *ll, const uint8_t *addr,
+                               uint32_t link)
+{
+    for (int i = 0; i < VBT_LL_MAX_CONN; i++) {
+        struct ll_conn *c = &ll->conns[i];
+        if (c->active && c->br && !memcmp(c->peer_addr, addr, 6) &&
+            (!link || c->access_addr == link))
+            return c;
+    }
+    return NULL;
+}
+
+static struct ll_conn *br_conn_handle(struct vbt_ll *ll, const uint8_t *p,
+                                      uint8_t n)
+{
+    struct ll_conn *c = n >= 2 ? conn_by_handle(ll, (uint16_t)((p[0] | p[1] << 8) & 0x0fff)) : NULL;
+    return c && c->br ? c : NULL;
+}
+
+static struct ll_conn *br_link_up(struct vbt_ll *ll, const uint8_t *addr,
+                                  uint32_t link, uint8_t role, uint8_t feats)
+{
+    struct ll_conn *c = conn_alloc(ll);
+    if (!c) return NULL;
+    c->br = true;
+    c->access_addr = link;
+    c->role = role;
+    c->peer_addr_type = 0;
+    memcpy(c->peer_addr, addr, 6);
+    c->peer_feats = feats;
+    c->link_policy = ll->br.link_policy;
+    c->pkt_type = 0xcc18;
+    c->lsto = 0x7d00;                  /* 20 s */
+    c->flush_to = 0;
+    return c;
+}
+
+static bool bredr_add_job(struct vbt_ll *ll, uint8_t kind, const uint8_t *addr,
+                          uint32_t link)
 {
     struct bredr_state *b = &ll->br;
     for (int i = 0; i < BR_JOBS; i++) {
         if (b->jobs[i].active) continue;
         b->jobs[i].active = true;
         b->jobs[i].kind = kind;
+        b->jobs[i].link = link;
         memcpy(b->jobs[i].addr, addr, 6);
         /* Page timeout is in 0.625 ms slots. */
         b->jobs[i].due_ms = ll->now_ms + (b->page_timeout * 5u) / 8u;
@@ -784,20 +1060,20 @@ static bool bredr_add_job(struct vbt_ll *ll, uint8_t kind, const uint8_t *addr)
     return false;
 }
 
-static void bredr_finish_job(struct vbt_ll *ll, int i, uint8_t status)
+/* End a page or name request: a Connection Complete or Remote Name
+ * Request Complete with this status (and name, for a name that came). */
+static void bredr_finish_job(struct vbt_ll *ll, int i, uint8_t status,
+                             const uint8_t *name)
 {
     struct bredr_state *b = &ll->br;
     if (b->jobs[i].kind == BR_JOB_CONN) {
-        uint8_t e[11] = { status, 0, 0 };
-        memcpy(e + 3, b->jobs[i].addr, 6);
-        e[9] = 0x01;                  /* ACL */
-        e[10] = 0x00;
-        bredr_event(ll, EVT_CONN_COMPLETE, e, sizeof(e));
+        evt_conn_complete(ll, status, 0, b->jobs[i].addr);
     } else {
         uint8_t e[1 + 6 + 248];
         memset(e, 0, sizeof(e));
         e[0] = status;
         memcpy(e + 1, b->jobs[i].addr, 6);
+        if (name) memcpy(e + 7, name, 248);
         bredr_event(ll, EVT_REMOTE_NAME_REQ_COMPLETE, e, sizeof(e));
     }
     b->jobs[i].active = false;
@@ -812,17 +1088,514 @@ static int bredr_find_job(struct vbt_ll *ll, uint8_t kind, const uint8_t *a)
     return -1;
 }
 
-static void bredr_tick(struct vbt_ll *ll)
+static int br_find_incoming(struct vbt_ll *ll, const uint8_t *a)
+{
+    for (int i = 0; i < BR_INCOMING; i++)
+        if (ll->br.incoming[i].active &&
+            !memcmp(ll->br.incoming[i].addr, a, 6))
+            return i;
+    return -1;
+}
+
+/* Answer a page we were asked about: accept (status 0) or refuse. */
+static void br_page_answer(struct vbt_ll *ll, int i, uint8_t status,
+                           uint8_t want_central)
 {
     struct bredr_state *b = &ll->br;
-    if (b->inquiry_active && ll->now_ms >= b->inquiry_end_ms) {
+    uint8_t addr[6];
+    uint32_t link = b->incoming[i].link;
+    memcpy(addr, b->incoming[i].addr, 6);
+    uint8_t feats = b->incoming[i].feats;
+    uint8_t role = (want_central && b->incoming[i].allow_switch) ? 0 : 1;
+    b->incoming[i].active = false;
+
+    struct ll_conn *c = NULL;
+    if (status == HCI_SUCCESS) {
+        c = br_link_up(ll, addr, link, role, feats);
+        if (!c) status = HCI_LIMITED_RESOURCES;
+    }
+    uint8_t r[3] = { status, role, br_host_feats(ll) };
+    br_send(ll, VBT_BR_PAGE_RSP, addr, link, r, 3);
+    if (!c) {
+        evt_conn_complete(ll, status, 0, addr);
+        return;
+    }
+    if (role == 0) evt_role_change(ll, addr, 0);
+    evt_conn_complete(ll, HCI_SUCCESS, c->handle, addr);
+}
+
+static void br_sec_reset(struct ll_conn *c)
+{
+    c->sec = SEC_IDLE;
+    c->sec_initiator = false;
+    c->local_done = c->peer_done = false;
+    c->local_ok = c->peer_ok = false;
+    c->local_val = c->peer_val = 0;
+}
+
+/* A security transaction ended: tell our host if it was waiting on one
+ * (its own Authentication Requested, possibly deferred by a collision). */
+static void br_auth_done(struct vbt_ll *ll, struct ll_conn *c, uint8_t status)
+{
+    br_sec_reset(c);
+    if (c->host_auth) {
+        c->host_auth = false;
+        evt_handle(ll, EVT_AUTH_COMPLETE, status, c->handle);
+    }
+}
+
+static const uint8_t *br_nonce_i(struct ll_conn *c)
+{
+    return c->sec_initiator ? c->nonce : c->peer_nonce;
+}
+
+static const uint8_t *br_nonce_r(struct ll_conn *c)
+{
+    return c->sec_initiator ? c->peer_nonce : c->nonce;
+}
+
+/* Both hosts have answered (confirm, passkey or PIN): settle pairing. */
+static void br_pair_check(struct vbt_ll *ll, struct ll_conn *c)
+{
+    if (c->sec != SEC_USER || !c->local_done || !c->peer_done) return;
+    bool ok = c->local_ok && c->peer_ok;
+    if (ok && c->method != PAIR_NC) ok = c->local_val == c->peer_val;
+    uint8_t st = ok ? HCI_SUCCESS : HCI_AUTH_FAILURE;
+    if (c->method != PAIR_LEGACY) evt_spc(ll, st, c->peer_addr);
+    if (ok) {
+        uint8_t v[4], e[6 + 16 + 1];
+        put32(v, c->local_val);
+        uint8_t ni[16 + 4];
+        memcpy(ni, br_nonce_i(c), 16);
+        memcpy(ni + 16, v, 4);
+        br_hash(c->key, 16, 'K', ni, sizeof(ni), br_nonce_r(c), 16);
+        c->key_set = c->authed = true;
+        memcpy(e, c->peer_addr, 6);
+        memcpy(e + 6, c->key, 16);
+        e[22] = c->method == PAIR_LEGACY ? 0x00 :            /* combination */
+                (c->method == PAIR_PASSKEY ||
+                 (c->io[0] == 1 && c->peer_io[0] == 1)) ? 0x05  /* auth P-192 */
+                                                        : 0x04; /* unauth */
+        bredr_event(ll, EVT_LINK_KEY_NOTIFICATION, e, sizeof(e));
+    }
+    br_auth_done(ll, c, st);
+}
+
+/* IO capabilities are known on both sides: ask our host what the
+ * association model needs (Core v5.4 Vol 3 Part C 5.2.2.6). */
+static void br_ssp_user(struct vbt_ll *ll, struct ll_conn *c)
+{
+    uint8_t l = c->io[0], r = c->peer_io[0], h[4], e[10];
+    br_hash(h, 4, 'V', br_nonce_i(c), 16, br_nonce_r(c), 16);
+    uint32_t v = get32(h) % 1000000u;
+    c->sec = SEC_USER;
+    memcpy(e, c->peer_addr, 6);
+    put32(e + 6, v);
+    if (l == 3 || r == 3 || (l != 2 && r != 2)) {
+        /* Numeric comparison, or Just Works (the same event; hosts accept
+         * it themselves when nobody can compare). */
+        c->method = PAIR_NC;
+        bredr_event(ll, EVT_USER_CONFIRM_REQUEST, e, 10);
+    } else {
+        c->method = PAIR_PASSKEY;
+        if (l == 2) {
+            evt_addr(ll, EVT_USER_PASSKEY_REQUEST, c->peer_addr);
+        } else {                     /* we display, they type it */
+            uint8_t m[5] = { 1 };
+            put32(m + 1, v);
+            bredr_event(ll, EVT_USER_PASSKEY_NOTIFICATION, e, 10);
+            c->local_val = v;
+            c->local_done = c->local_ok = true;
+            br_lmp(ll, c, VBT_LMP_CONFIRM, m, 5);
+            br_pair_check(ll, c);
+        }
+    }
+}
+
+/* Our host has no key for the peer (or gave none): pair. */
+static void br_start_pairing(struct vbt_ll *ll, struct ll_conn *c)
+{
+    br_random(ll, c->nonce, 16);
+    c->sec_initiator = true;
+    if (ll->br.ssp_mode && (c->peer_feats & 0x01)) {
+        c->sec = SEC_IOCAP_REQ;
+        evt_addr(ll, EVT_IO_CAP_REQUEST, c->peer_addr);
+    } else {
+        c->method = PAIR_LEGACY;
+        c->sec = SEC_USER;
+        evt_addr(ll, EVT_PIN_CODE_REQUEST, c->peer_addr);
+    }
+}
+
+/* Is the peer starting a transaction while we are in one of our own?
+ * The central's wins (as LMP resolves collisions); a peripheral drops
+ * its own and its host hears the outcome of the central's. */
+static bool br_collision(struct vbt_ll *ll, struct ll_conn *c, uint8_t op)
+{
+    if (c->sec == SEC_IDLE || !c->sec_initiator) return false;
+    if (c->role == 0) {
+        uint8_t r[2] = { op, HCI_LMP_COLLISION };
+        br_lmp(ll, c, VBT_LMP_NOT_ACCEPTED, r, 2);
+        return true;
+    }
+    br_sec_reset(c);
+    return false;
+}
+
+static void br_lmp_rx(struct vbt_ll *ll, struct ll_conn *c,
+                      const uint8_t *q, size_t n)
+{
+    if (n < 1) return;
+    uint8_t op = q[0];
+    q++; n--;
+    switch (op) {
+    case VBT_LMP_AU_RAND:
+        if (n < 16 || br_collision(ll, c, op)) return;
+        br_sec_reset(c);
+        memcpy(c->au_rand, q, 16);
+        c->sec = SEC_RESP_KEY_REQ;
+        evt_addr(ll, EVT_LINK_KEY_REQUEST, c->peer_addr);
+        break;
+    case VBT_LMP_SRES: {
+        if (n < 4 || c->sec != SEC_WAIT_SRES) return;
+        uint8_t want[4];
+        br_hash(want, 4, 'S', c->key, 16, c->au_rand, 16);
+        uint8_t st = memcmp(want, q, 4) ? HCI_AUTH_FAILURE : HCI_SUCCESS;
+        if (st == HCI_SUCCESS) c->key_set = c->authed = true;
+        else c->key_set = false;
+        br_lmp(ll, c, VBT_LMP_AUTH_DONE, &st, 1);
+        br_auth_done(ll, c, st);
+        break;
+    }
+    case VBT_LMP_AUTH_DONE:
+        if (n < 1 || c->sec != SEC_WAIT_RESULT) return;
+        if (q[0] == HCI_SUCCESS) c->authed = true;
+        else c->key_set = false;
+        br_auth_done(ll, c, q[0]);
+        break;
+    case VBT_LMP_NOT_ACCEPTED:
+        if (n < 2) return;
+        if (q[1] == HCI_LMP_COLLISION) {
+            /* We are the peripheral and the central's transaction goes
+             * first; our host's request is answered by its outcome. */
+            br_sec_reset(c);
+            return;
+        }
+        if ((q[0] == VBT_LMP_AU_RAND && c->sec == SEC_WAIT_SRES) ||
+            (q[0] == VBT_LMP_PAIR && c->sec == SEC_WAIT_PAIR_RSP)) {
+            if (q[0] == VBT_LMP_PAIR) evt_spc(ll, q[1], c->peer_addr);
+            br_auth_done(ll, c, q[1]);
+        }
+        break;
+    case VBT_LMP_PAIR:
+        if (n < 20 || br_collision(ll, c, op)) return;
+        br_sec_reset(c);
+        memcpy(c->peer_io, q + 1, 3);
+        memcpy(c->peer_nonce, q + 4, 16);
+        if (q[0]) {                                   /* SSP */
+            if (!ll->br.ssp_mode) {
+                uint8_t r[2] = { op, HCI_SSP_NOT_SUPPORTED };
+                br_lmp(ll, c, VBT_LMP_NOT_ACCEPTED, r, 2);
+                return;
+            }
+            uint8_t e[9];
+            memcpy(e, c->peer_addr, 6);
+            memcpy(e + 6, c->peer_io, 3);
+            c->sec = SEC_IOCAP_REQ;
+            bredr_event(ll, EVT_IO_CAP_RESPONSE, e, 9);
+            evt_addr(ll, EVT_IO_CAP_REQUEST, c->peer_addr);
+        } else {                                      /* legacy PIN */
+            memset(c->nonce, 0, 16);
+            c->method = PAIR_LEGACY;
+            c->sec = SEC_USER;
+            evt_addr(ll, EVT_PIN_CODE_REQUEST, c->peer_addr);
+        }
+        break;
+    case VBT_LMP_PAIR_RSP: {
+        if (n < 19 || c->sec != SEC_WAIT_PAIR_RSP) return;
+        uint8_t e[9];
+        memcpy(c->peer_io, q, 3);
+        memcpy(c->peer_nonce, q + 3, 16);
+        memcpy(e, c->peer_addr, 6);
+        memcpy(e + 6, c->peer_io, 3);
+        bredr_event(ll, EVT_IO_CAP_RESPONSE, e, 9);
+        br_ssp_user(ll, c);
+        break;
+    }
+    case VBT_LMP_CONFIRM:
+        if (n < 5) return;
+        c->peer_done = true;
+        c->peer_ok = q[0] != 0;
+        c->peer_val = get32(q + 1);
+        br_pair_check(ll, c);
+        break;
+    case VBT_LMP_ENC: {
+        if (n < 1) return;
+        uint8_t on = q[0] ? 1 : 0;
+        uint8_t st = (on && !c->key_set) ? HCI_KEY_MISSING : HCI_SUCCESS;
+        uint8_t r[2] = { st, on };
+        br_lmp(ll, c, VBT_LMP_ENC_RSP, r, 2);
+        if (st == HCI_SUCCESS) {
+            c->encrypted = on;
+            evt_enc_change(ll, HCI_SUCCESS, c->handle, on);
+        }
+        break;
+    }
+    case VBT_LMP_ENC_RSP:
+        if (n < 2) return;
+        if (q[0] == HCI_SUCCESS) c->encrypted = q[1];
+        evt_enc_change(ll, q[0], c->handle, q[0] ? 0 : q[1]);
+        break;
+    case VBT_LMP_ROLE:
+        if (n < 1) return;
+        c->role = q[0] ? 1 : 0;
+        evt_role_change(ll, c->peer_addr, c->role);
+        break;
+    case VBT_LMP_MODE:
+        if (n < 3) return;
+        c->mode = q[0];
+        evt_mode_change(ll, c->handle, q[0], (uint16_t)(q[1] | q[2] << 8));
+        break;
+    default:
+        break;
+    }
+}
+
+static bool br_iac_match(const struct bredr_state *b, const uint8_t *lap)
+{
+    for (int i = 0; i < b->num_iac && i < 2; i++)
+        if (!memcmp(b->iac_lap[i], lap, 3)) return true;
+    return false;
+}
+
+static void br_inquiry_result(struct vbt_ll *ll, const uint8_t *addr,
+                              const uint8_t *q, size_t n, int8_t rssi)
+{
+    struct bredr_state *b = &ll->br;
+    if (n < 7 + 240) return;
+    for (int i = 0; i < b->inq_seen_n; i++)
+        if (!memcmp(b->inq_seen[i], addr, 6)) return;
+    if (b->inq_seen_n < BR_INQ_SEEN)
+        memcpy(b->inq_seen[b->inq_seen_n++], addr, 6);
+
+    uint8_t e[255];
+    e[0] = 1;                          /* one response */
+    memcpy(e + 1, addr, 6);
+    e[7] = q[5];                       /* page scan repetition mode */
+    bool has_eir = false;
+    for (int i = 0; i < 240; i++) if (q[7 + i]) { has_eir = true; break; }
+    if (b->inquiry_mode == 0) {
+        e[8] = e[9] = 0;               /* reserved */
+        memcpy(e + 10, q, 3);          /* class of device */
+        memcpy(e + 13, q + 3, 2);      /* clock offset */
+        bredr_event(ll, EVT_INQUIRY_RESULT, e, 15);
+    } else {
+        e[8] = 0;
+        memcpy(e + 9, q, 3);
+        memcpy(e + 12, q + 3, 2);
+        e[14] = (uint8_t)rssi;
+        if (b->inquiry_mode == 2 && has_eir) {
+            memcpy(e + 15, q + 7, 240);
+            bredr_event(ll, EVT_EXT_INQUIRY_RESULT, e, 255);
+        } else {
+            bredr_event(ll, EVT_INQUIRY_RESULT_RSSI, e, 15);
+        }
+    }
+    if (b->inq_max && b->inq_seen_n >= b->inq_max) {
         uint8_t st = HCI_SUCCESS;
         b->inquiry_active = false;
         bredr_event(ll, EVT_INQUIRY_COMPLETE, &st, 1);
     }
+}
+
+/* One BR frame from the medium. */
+static void br_rx(struct vbt_ll *ll, const struct vbt_frame_hdr *hdr,
+                  const uint8_t *pdu, size_t n)
+{
+    struct bredr_state *b = &ll->br;
+    if (n < VBT_BR_HDR) return;
+    const uint8_t type = pdu[0], *dst = pdu + 1, *src = hdr->tx_addr;
+    const uint8_t *q = pdu + VBT_BR_HDR;
+    size_t qn = n - VBT_BR_HDR;
+    uint32_t link = hdr->access_addr;
+    if (!memcmp(src, ll->public_addr, 6)) return;
+
+    if (type == VBT_BR_INQUIRY) {
+        if (memcmp(dst, ZERO6, 6) || qn < 3 || !(b->scan_enable & 0x01) ||
+            !br_iac_match(b, q))
+            return;
+        uint8_t r[7 + 240] = { 0 };
+        memcpy(r, b->class_of_device, 3);
+        r[5] = 0x01;                   /* R1 */
+        r[6] = br_host_feats(ll);
+        memcpy(r + 7, b->eir, 240);
+        br_send(ll, VBT_BR_INQUIRY_RSP, src, 0, r, sizeof(r));
+        return;
+    }
+    if (memcmp(dst, ll->public_addr, 6)) return;
+
+    switch (type) {
+    case VBT_BR_INQUIRY_RSP:
+        if (b->inquiry_active) br_inquiry_result(ll, src, q, qn, hdr->rssi);
+        break;
+    case VBT_BR_PAGE: {
+        if (qn < 5 || !(b->scan_enable & 0x02)) return;
+        if (br_conn(ll, src, 0)) {
+            uint8_t r[3] = { HCI_CONN_EXISTS, 1, br_host_feats(ll) };
+            br_send(ll, VBT_BR_PAGE_RSP, src, link, r, 3);
+            return;
+        }
+        int i = br_find_incoming(ll, src);
+        for (int k = 0; i < 0 && k < BR_INCOMING; k++)
+            if (!b->incoming[k].active) i = k;
+        if (i < 0) {
+            uint8_t r[3] = { HCI_LIMITED_RESOURCES, 1, br_host_feats(ll) };
+            br_send(ll, VBT_BR_PAGE_RSP, src, link, r, 3);
+            return;
+        }
+        b->incoming[i].active = true;
+        memcpy(b->incoming[i].addr, src, 6);
+        b->incoming[i].link = link;
+        b->incoming[i].feats = q[3];
+        b->incoming[i].allow_switch = q[4];
+        b->incoming[i].due_ms = ll->now_ms + (b->conn_accept_timeout * 5u) / 8u;
+        uint8_t e[10];
+        memcpy(e, src, 6);
+        memcpy(e + 6, q, 3);
+        e[9] = 0x01;                   /* ACL */
+        bredr_event(ll, EVT_CONN_REQUEST, e, 10);
+        break;
+    }
+    case VBT_BR_PAGE_RSP: {
+        if (qn < 3) return;
+        int j = bredr_find_job(ll, BR_JOB_CONN, src);
+        if (j < 0 || b->jobs[j].link != link) {
+            /* A page we gave up on was accepted after all: hang up. */
+            if (q[0] == HCI_SUCCESS) {
+                uint8_t r = HCI_CONN_TERM_LOCAL_HOST;
+                br_send(ll, VBT_BR_DETACH, src, link, &r, 1);
+            }
+            return;
+        }
+        b->jobs[j].active = false;
+        if (q[0] != HCI_SUCCESS) {
+            evt_conn_complete(ll, q[0], 0, src);
+            return;
+        }
+        struct ll_conn *c = br_link_up(ll, src, link, q[1] ? 0 : 1, q[2]);
+        if (!c) {
+            uint8_t r = HCI_LIMITED_RESOURCES;
+            br_send(ll, VBT_BR_DETACH, src, link, &r, 1);
+            evt_conn_complete(ll, HCI_LIMITED_RESOURCES, 0, src);
+            return;
+        }
+        if (c->role == 1) evt_role_change(ll, src, 1);
+        evt_conn_complete(ll, HCI_SUCCESS, c->handle, src);
+        break;
+    }
+    case VBT_BR_NAME_REQ:
+        if ((b->scan_enable & 0x02) || br_conn(ll, src, 0)) {
+            uint8_t r[1 + 248];
+            r[0] = br_host_feats(ll);
+            memcpy(r + 1, b->local_name, 248);
+            br_send(ll, VBT_BR_NAME_RSP, src, 0, r, sizeof(r));
+        }
+        break;
+    case VBT_BR_NAME_RSP: {
+        int j = bredr_find_job(ll, BR_JOB_NAME, src);
+        if (j < 0 || qn < 1 + 248) return;
+        uint8_t e[14] = { 0 };
+        memcpy(e, src, 6);
+        e[6] = q[0];
+        bredr_event(ll, EVT_REMOTE_HOST_FEATURES, e, 14);
+        bredr_finish_job(ll, j, HCI_SUCCESS, q + 1);
+        break;
+    }
+    case VBT_BR_DETACH: {
+        if (qn < 1) return;
+        struct ll_conn *c = br_conn(ll, src, link);
+        if (c) {
+            c->active = false;
+            evt_disconn_complete(ll, c->handle, q[0]);
+            return;
+        }
+        int i = br_find_incoming(ll, src);
+        if (i >= 0 && b->incoming[i].link == link) {
+            b->incoming[i].active = false;     /* the pager gave up */
+            evt_conn_complete(ll, HCI_PAGE_TIMEOUT, 0, src);
+        }
+        break;
+    }
+    case VBT_BR_ACL: {
+        struct ll_conn *c = br_conn(ll, src, link);
+        if (!c || qn < 1) return;
+        uint16_t dl = (uint16_t)(qn - 1);
+        uint8_t p[5 + BR_ACL_CHUNK];
+        if (dl > BR_ACL_CHUNK) return;
+        uint16_t hf = (uint16_t)(c->handle | ((q[0] ? 0x2u : 0x1u) << 12));
+        p[0] = HCI_ACL_PKT;
+        p[1] = (uint8_t)hf; p[2] = (uint8_t)(hf >> 8);
+        p[3] = (uint8_t)dl; p[4] = (uint8_t)(dl >> 8);
+        memcpy(p + 5, q + 1, dl);
+        send_hci(ll, p, 5 + dl);
+        break;
+    }
+    case VBT_BR_LMP: {
+        struct ll_conn *c = br_conn(ll, src, link);
+        if (c) br_lmp_rx(ll, c, q, qn);
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+/* Host ACL data on a Classic link, cut to frame size. */
+static void br_acl_tx(struct vbt_ll *ll, struct ll_conn *c, uint8_t pb,
+                      const uint8_t *d, uint16_t n)
+{
+    uint8_t start = pb != 0x01;
+    do {
+        uint16_t k = n > BR_ACL_CHUNK ? BR_ACL_CHUNK : n;
+        uint8_t body[1 + BR_ACL_CHUNK];
+        body[0] = start;
+        memcpy(body + 1, d, k);
+        br_send(ll, VBT_BR_ACL, c->peer_addr, c->access_addr, body, 1u + k);
+        start = 0;
+        d += k;
+        n = (uint16_t)(n - k);
+    } while (n);
+}
+
+/* Hang up every Classic link, as a controller powering off would. */
+static void br_drop_all(struct vbt_ll *ll, uint8_t reason)
+{
+    for (int i = 0; i < VBT_LL_MAX_CONN; i++) {
+        struct ll_conn *c = &ll->conns[i];
+        if (c->active && c->br)
+            br_send(ll, VBT_BR_DETACH, c->peer_addr, c->access_addr, &reason, 1);
+    }
+}
+
+static void bredr_tick(struct vbt_ll *ll)
+{
+    struct bredr_state *b = &ll->br;
+    if (b->inquiry_active) {
+        if (ll->now_ms >= b->inquiry_end_ms) {
+            uint8_t st = HCI_SUCCESS;
+            b->inquiry_active = false;
+            bredr_event(ll, EVT_INQUIRY_COMPLETE, &st, 1);
+        } else if (ll->now_ms >= b->inq_next_ms) {
+            br_send(ll, VBT_BR_INQUIRY, ZERO6, 0, b->inq_lap, 3);
+            b->inq_next_ms = ll->now_ms + BR_INQUIRY_REPEAT_MS;
+        }
+    }
     for (int i = 0; i < BR_JOBS; i++)
         if (b->jobs[i].active && ll->now_ms >= b->jobs[i].due_ms)
-            bredr_finish_job(ll, i, HCI_PAGE_TIMEOUT);
+            bredr_finish_job(ll, i, HCI_PAGE_TIMEOUT, NULL);
+    for (int i = 0; i < BR_INCOMING; i++)
+        if (b->incoming[i].active && ll->now_ms >= b->incoming[i].due_ms)
+            br_page_answer(ll, i, HCI_ACCEPT_TIMEOUT, 0);
 }
 
 /* Return a 1- or 2-byte setting: [status, value...]. */
@@ -859,40 +1632,261 @@ static bool bredr_command(struct vbt_ll *ll, uint16_t op, const uint8_t *p,
     switch (op) {
     /* ---- Link control ---- */
     case 0x0401:                               /* Inquiry */
+        if (n < 5) { cmd_status(ll, op, HCI_INVALID_PARAMS); break; }
         if (b->inquiry_active) { cmd_status(ll, op, HCI_CMD_DISALLOWED); break; }
         cmd_status(ll, op, HCI_SUCCESS);
         b->inquiry_active = true;
-        /* Inquiry_Length is in 1.28 s units; finish sooner when long, as
-         * there is nothing to find. */
+        memcpy(b->inq_lap, p, 3);
+        b->inq_max = p[4];
+        b->inq_seen_n = 0;
+        /* Inquiry_Length is in 1.28 s units. Everyone in range answers
+         * the first round, so long inquiries end after 5 s. */
         b->inquiry_end_ms = ll->now_ms +
-            (n >= 4 ? (p[3] > 4 ? 4 : p[3]) : 1) * 1280u;
+            (p[3] > 4 ? 4u : p[3] ? p[3] : 1u) * 1280u;
+        br_send(ll, VBT_BR_INQUIRY, ZERO6, 0, b->inq_lap, 3);
+        b->inq_next_ms = ll->now_ms + BR_INQUIRY_REPEAT_MS;
         break;
     case 0x0402:                               /* Inquiry Cancel */
         b->inquiry_active = false;
         cmd_complete_status(ll, op, HCI_SUCCESS);
         break;
-    case 0x0405:                               /* Create Connection */
-        cmd_status(ll, op, bredr_add_job(ll, BR_JOB_CONN, addr)
-                   ? HCI_SUCCESS : HCI_CMD_DISALLOWED);
+    case 0x0405: {                             /* Create Connection */
+        uint32_t link = ll_rand32(ll) | 1u;
+        if (n < 13) { cmd_status(ll, op, HCI_INVALID_PARAMS); break; }
+        if (br_conn(ll, addr, 0) || bredr_find_job(ll, BR_JOB_CONN, addr) >= 0) {
+            cmd_status(ll, op, HCI_CONN_EXISTS);
+            break;
+        }
+        if (!bredr_add_job(ll, BR_JOB_CONN, addr, link)) {
+            cmd_status(ll, op, HCI_CMD_DISALLOWED);
+            break;
+        }
+        cmd_status(ll, op, HCI_SUCCESS);
+        uint8_t r[5];
+        memcpy(r, b->class_of_device, 3);
+        r[3] = br_host_feats(ll);
+        r[4] = p[12];                          /* allow role switch */
+        br_send(ll, VBT_BR_PAGE, addr, link, r, 5);
         break;
+    }
     case 0x0408: {                             /* Create Connection Cancel */
         int i = bredr_find_job(ll, BR_JOB_CONN, addr);
         ret_ok_addr(ll, op, i < 0 ? HCI_UNKNOWN_CONN_ID : HCI_SUCCESS, addr);
-        if (i >= 0) bredr_finish_job(ll, i, HCI_UNKNOWN_CONN_ID);
+        if (i >= 0) {
+            uint8_t r = HCI_UNKNOWN_CONN_ID;
+            br_send(ll, VBT_BR_DETACH, addr, b->jobs[i].link, &r, 1);
+            bredr_finish_job(ll, i, HCI_UNKNOWN_CONN_ID, NULL);
+        }
         break;
     }
     case 0x0409:                               /* Accept Connection Request */
-    case 0x040A:                               /* Reject Connection Request */
-        cmd_status(ll, op, HCI_UNKNOWN_CONN_ID);
+    case 0x040A: {                             /* Reject Connection Request */
+        int i = br_find_incoming(ll, addr);
+        cmd_status(ll, op, i < 0 ? HCI_UNKNOWN_CONN_ID : HCI_SUCCESS);
+        if (i < 0) break;
+        if (op == 0x0409)
+            br_page_answer(ll, i, HCI_SUCCESS, n >= 7 && p[6] == 0x00);
+        else
+            br_page_answer(ll, i, n >= 7 && p[6] ? p[6] : 0x0F, 0);
         break;
+    }
     case 0x0419:                               /* Remote Name Request */
-        cmd_status(ll, op, bredr_add_job(ll, BR_JOB_NAME, addr)
-                   ? HCI_SUCCESS : HCI_CMD_DISALLOWED);
+        if (!bredr_add_job(ll, BR_JOB_NAME, addr, 0)) {
+            cmd_status(ll, op, HCI_CMD_DISALLOWED);
+            break;
+        }
+        cmd_status(ll, op, HCI_SUCCESS);
+        br_send(ll, VBT_BR_NAME_REQ, addr, 0, NULL, 0);
         break;
     case 0x041A: {                             /* Remote Name Request Cancel */
         int i = bredr_find_job(ll, BR_JOB_NAME, addr);
         ret_ok_addr(ll, op, i < 0 ? HCI_UNKNOWN_CONN_ID : HCI_SUCCESS, addr);
-        if (i >= 0) bredr_finish_job(ll, i, 0x02);
+        if (i >= 0) bredr_finish_job(ll, i, 0x02, NULL);
+        break;
+    }
+    case 0x040F: {                             /* Change Connection Packet Type */
+        struct ll_conn *c = br_conn_handle(ll, p, n);
+        cmd_status(ll, op, c ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID);
+        if (!c) break;
+        if (n >= 4) c->pkt_type = le16(p + 2);
+        uint8_t e[5] = { HCI_SUCCESS, (uint8_t)c->handle, (uint8_t)(c->handle >> 8),
+                         (uint8_t)c->pkt_type, (uint8_t)(c->pkt_type >> 8) };
+        bredr_event(ll, EVT_CONN_PKT_TYPE_CHANGED, e, 5);
+        break;
+    }
+    case 0x041B:                               /* Read Remote Supported Feat */
+    case 0x041C: {                             /* Read Remote Extended Feat */
+        struct ll_conn *c = br_conn_handle(ll, p, n);
+        cmd_status(ll, op, c ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID);
+        if (!c) break;
+        uint8_t page = (op == 0x041C && n >= 3) ? p[2] : 0;
+        uint8_t e[13] = { page > 1 ? HCI_INVALID_PARAMS : HCI_SUCCESS,
+                          (uint8_t)c->handle, (uint8_t)(c->handle >> 8),
+                          page, 1 };
+        if (page == 0) memcpy(e + 5, BREDR_FEATURES_P0, 8);
+        else if (page == 1) e[5] = c->peer_feats;
+        if (op == 0x041B) {
+            memmove(e + 3, e + 5, 8);
+            bredr_event(ll, EVT_READ_REMOTE_FEATURES_CMPL, e, 11);
+        } else {
+            bredr_event(ll, EVT_READ_REMOTE_EXT_FEAT_CMPL, e, 13);
+        }
+        break;
+    }
+    case 0x041F: {                             /* Read Clock Offset */
+        struct ll_conn *c = br_conn_handle(ll, p, n);
+        cmd_status(ll, op, c ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID);
+        if (!c) break;
+        uint8_t e[5] = { HCI_SUCCESS, (uint8_t)c->handle, (uint8_t)(c->handle >> 8) };
+        bredr_event(ll, EVT_READ_CLOCK_OFFSET_CMPL, e, 5);
+        break;
+    }
+    case 0x0428:                               /* Setup Synchronous Conn */
+        cmd_status(ll, op, HCI_UNSUPPORTED_FEATURE);   /* no SCO yet */
+        break;
+    /* ---- Security ---- */
+    case 0x0411: {                             /* Authentication Requested */
+        struct ll_conn *c = br_conn_handle(ll, p, n);
+        cmd_status(ll, op, c ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID);
+        if (!c) break;
+        c->host_auth = true;
+        if (c->sec != SEC_IDLE) break;   /* answered by the one under way */
+        c->sec_initiator = true;
+        c->sec = SEC_KEY_REQ;
+        evt_addr(ll, EVT_LINK_KEY_REQUEST, c->peer_addr);
+        break;
+    }
+    case 0x040B:                               /* Link Key Request Reply */
+    case 0x040C: {                             /* ... Negative Reply */
+        struct ll_conn *c = br_conn(ll, addr, 0);
+        bool key = op == 0x040B && n >= 22;
+        ret_ok_addr(ll, op, c ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID, addr);
+        if (!c) break;
+        if (c->sec == SEC_KEY_REQ) {
+            if (key) {
+                memcpy(c->key, p + 6, 16);
+                br_random(ll, c->au_rand, 16);
+                c->sec = SEC_WAIT_SRES;
+                br_lmp(ll, c, VBT_LMP_AU_RAND, c->au_rand, 16);
+            } else {
+                br_start_pairing(ll, c);
+            }
+        } else if (c->sec == SEC_RESP_KEY_REQ) {
+            if (key) {
+                uint8_t sres[4];
+                memcpy(c->key, p + 6, 16);
+                c->key_set = true;
+                br_hash(sres, 4, 'S', c->key, 16, c->au_rand, 16);
+                c->sec = SEC_WAIT_RESULT;
+                br_lmp(ll, c, VBT_LMP_SRES, sres, 4);
+            } else {
+                uint8_t r[2] = { VBT_LMP_AU_RAND, HCI_KEY_MISSING };
+                br_lmp(ll, c, VBT_LMP_NOT_ACCEPTED, r, 2);
+                br_auth_done(ll, c, HCI_KEY_MISSING);
+            }
+        }
+        break;
+    }
+    case 0x040D:                               /* PIN Code Request Reply */
+    case 0x040E: {                             /* ... Negative Reply */
+        struct ll_conn *c = br_conn(ll, addr, 0);
+        bool ok = c && c->sec == SEC_USER && c->method == PAIR_LEGACY &&
+                  !c->local_done;
+        ret_ok_addr(ll, op, !c ? HCI_UNKNOWN_CONN_ID :
+                    ok ? HCI_SUCCESS : HCI_CMD_DISALLOWED, addr);
+        if (!ok) break;
+        if (op == 0x040E || n < 23) {
+            if (c->sec_initiator) {    /* the peer never heard of it */
+                br_auth_done(ll, c, HCI_KEY_MISSING);
+                break;
+            }
+            c->local_done = true;
+            c->local_ok = false;
+        } else {
+            uint8_t h[4];
+            br_hash(h, 4, 'P', p + 7, p[6] > 16 ? 16 : p[6], NULL, 0);
+            c->local_val = get32(h);
+            c->local_done = c->local_ok = true;
+            if (c->sec_initiator) {
+                uint8_t m[20] = { 0 };          /* legacy, no IO caps */
+                memcpy(m + 4, c->nonce, 16);
+                br_lmp(ll, c, VBT_LMP_PAIR, m, 20);
+            }
+        }
+        uint8_t m[5] = { c->local_ok };
+        put32(m + 1, c->local_val);
+        br_lmp(ll, c, VBT_LMP_CONFIRM, m, 5);
+        br_pair_check(ll, c);
+        break;
+    }
+    case 0x042B: {                             /* IO Capability Request Reply */
+        struct ll_conn *c = br_conn(ll, addr, 0);
+        bool ok = c && c->sec == SEC_IOCAP_REQ && n >= 9;
+        ret_ok_addr(ll, op, !c ? HCI_UNKNOWN_CONN_ID :
+                    ok ? HCI_SUCCESS : HCI_CMD_DISALLOWED, addr);
+        if (!ok) break;
+        memcpy(c->io, p + 6, 3);
+        if (c->sec_initiator) {
+            uint8_t m[20] = { 1 };
+            memcpy(m + 1, c->io, 3);
+            memcpy(m + 4, c->nonce, 16);
+            c->sec = SEC_WAIT_PAIR_RSP;
+            br_lmp(ll, c, VBT_LMP_PAIR, m, 20);
+        } else {
+            uint8_t m[19];
+            br_random(ll, c->nonce, 16);
+            memcpy(m, c->io, 3);
+            memcpy(m + 3, c->nonce, 16);
+            br_lmp(ll, c, VBT_LMP_PAIR_RSP, m, 19);
+            br_ssp_user(ll, c);
+        }
+        break;
+    }
+    case 0x0434: {                             /* IO Capability Req Neg Reply */
+        struct ll_conn *c = br_conn(ll, addr, 0);
+        bool ok = c && c->sec == SEC_IOCAP_REQ;
+        ret_ok_addr(ll, op, !c ? HCI_UNKNOWN_CONN_ID :
+                    ok ? HCI_SUCCESS : HCI_CMD_DISALLOWED, addr);
+        if (!ok) break;
+        uint8_t reason = n >= 7 && p[6] ? p[6] : HCI_PAIRING_NOT_ALLOWED;
+        if (!c->sec_initiator) {
+            uint8_t r[2] = { VBT_LMP_PAIR, reason };
+            br_lmp(ll, c, VBT_LMP_NOT_ACCEPTED, r, 2);
+        }
+        evt_spc(ll, reason, c->peer_addr);
+        br_auth_done(ll, c, reason);
+        break;
+    }
+    case 0x042C:                               /* User Confirmation Reply */
+    case 0x042D:                               /* ... Negative Reply */
+    case 0x042E:                               /* User Passkey Reply */
+    case 0x042F: {                             /* ... Negative Reply */
+        struct ll_conn *c = br_conn(ll, addr, 0);
+        uint8_t method = op <= 0x042D ? PAIR_NC : PAIR_PASSKEY;
+        bool ok = c && c->sec == SEC_USER && c->method == method &&
+                  !c->local_done;
+        ret_ok_addr(ll, op, !c ? HCI_UNKNOWN_CONN_ID :
+                    ok ? HCI_SUCCESS : HCI_CMD_DISALLOWED, addr);
+        if (!ok) break;
+        c->local_done = true;
+        c->local_ok = op == 0x042C || (op == 0x042E && n >= 10);
+        if (op == 0x042E && n >= 10) c->local_val = get32(p + 6);
+        uint8_t m[5] = { c->local_ok };
+        put32(m + 1, c->local_val);
+        br_lmp(ll, c, VBT_LMP_CONFIRM, m, 5);
+        br_pair_check(ll, c);
+        break;
+    }
+    case 0x0413: {                             /* Set Connection Encryption */
+        struct ll_conn *c = br_conn_handle(ll, p, n);
+        cmd_status(ll, op, c ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID);
+        if (!c) break;
+        uint8_t on = n >= 3 && p[2];
+        if (on && !c->key_set) {
+            evt_enc_change(ll, HCI_KEY_MISSING, c->handle, 0);
+            break;
+        }
+        br_lmp(ll, c, VBT_LMP_ENC, &on, 1);
         break;
     }
     /* ---- Link policy ---- */
@@ -968,14 +1962,18 @@ static bool bredr_command(struct vbt_ll *ll, uint16_t op, const uint8_t *p,
     case 0x0C25: ret16(ll, op, b->voice_setting); break;
     case 0x0C26: if (n >= 2) b->voice_setting = le16(p);
         cmd_complete_status(ll, op, HCI_SUCCESS); break;
-    case 0x0C38: ret8(ll, op, 1); break;       /* Read Num Supported IAC */
+    case 0x0C38: ret8(ll, op, 2); break;       /* Read Num Supported IAC */
     case 0x0C39: {                             /* Read Current IAC LAP */
-        uint8_t r[5] = { HCI_SUCCESS, 1 };
-        memcpy(r + 2, b->iac_lap, 3);
-        cmd_complete(ll, op, r, 5);
+        uint8_t r[8] = { HCI_SUCCESS, b->num_iac };
+        memcpy(r + 2, b->iac_lap, 6);
+        cmd_complete(ll, op, r, (uint8_t)(2 + 3 * b->num_iac));
         break;
     }
-    case 0x0C3A: if (n >= 4 && p[0] >= 1) memcpy(b->iac_lap, p + 1, 3);
+    case 0x0C3A:                               /* Write Current IAC LAP */
+        if (n >= 4 && p[0] >= 1 && p[0] <= 2 && n >= 1 + 3 * p[0]) {
+            b->num_iac = p[0];
+            memcpy(b->iac_lap, p + 1, 3u * p[0]);
+        }
         cmd_complete_status(ll, op, HCI_SUCCESS); break;
     case 0x0C42: ret8(ll, op, b->inq_scan_type); break;
     case 0x0C43: if (n >= 1) b->inq_scan_type = p[0];
@@ -1030,6 +2028,73 @@ static bool bredr_command(struct vbt_ll *ll, uint16_t op, const uint8_t *p,
         break;
     }
     /* ---- Informational ---- */
+    /* ---- Per-link policy and settings ---- */
+    case 0x0803:                               /* Sniff Mode */
+    case 0x0804: {                             /* Exit Sniff Mode */
+        struct ll_conn *c = br_conn_handle(ll, p, n);
+        uint8_t mode = op == 0x0803 ? 2 : 0;
+        if (!c) { cmd_status(ll, op, HCI_UNKNOWN_CONN_ID); break; }
+        if (c->mode == mode) { cmd_status(ll, op, HCI_CMD_DISALLOWED); break; }
+        cmd_status(ll, op, HCI_SUCCESS);
+        uint16_t iv = mode ? (n >= 4 ? le16(p + 2) : 0x0320) : 0;
+        uint8_t m[3] = { mode, (uint8_t)iv, (uint8_t)(iv >> 8) };
+        c->mode = mode;
+        evt_mode_change(ll, c->handle, mode, iv);
+        br_lmp(ll, c, VBT_LMP_MODE, m, 3);
+        break;
+    }
+    case 0x0807: {                             /* QoS Setup */
+        struct ll_conn *c = br_conn_handle(ll, p, n);
+        cmd_status(ll, op, c ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID);
+        if (!c) break;
+        uint8_t e[21] = { HCI_SUCCESS, (uint8_t)c->handle, (uint8_t)(c->handle >> 8) };
+        if (n >= 20) memcpy(e + 3, p + 2, 18);
+        bredr_event(ll, EVT_QOS_SETUP_COMPLETE, e, 21);
+        break;
+    }
+    case 0x0809:                               /* Role Discovery */
+    case 0x080C:                               /* Read Link Policy Settings */
+    case 0x0C27:                               /* Read Automatic Flush Tmo */
+    case 0x0C36:                               /* Read Link Supervision Tmo */
+    case 0x1403: {                             /* Read Link Quality */
+        struct ll_conn *c = br_conn_handle(ll, p, n);
+        uint16_t h = n >= 2 ? le16(p) & 0x0fff : 0;
+        uint16_t v = !c ? 0 : op == 0x0809 ? c->role : op == 0x080C ? c->link_policy :
+                     op == 0x0C27 ? c->flush_to : op == 0x0C36 ? c->lsto : 0xff;
+        uint8_t r[5] = { c ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID,
+                         (uint8_t)h, (uint8_t)(h >> 8), (uint8_t)v, (uint8_t)(v >> 8) };
+        cmd_complete(ll, op, r, (op == 0x0809 || op == 0x1403) ? 4 : 5);
+        break;
+    }
+    case 0x080D:                               /* Write Link Policy Settings */
+    case 0x0811:                               /* Sniff Subrating */
+    case 0x0C28:                               /* Write Automatic Flush Tmo */
+    case 0x0C37: {                             /* Write Link Supervision Tmo */
+        struct ll_conn *c = br_conn_handle(ll, p, n);
+        uint16_t h = n >= 2 ? le16(p) & 0x0fff : 0;
+        if (c && n >= 4) {
+            if (op == 0x080D) c->link_policy = le16(p + 2);
+            if (op == 0x0C28) c->flush_to = le16(p + 2);
+            if (op == 0x0C37) c->lsto = le16(p + 2);
+        }
+        uint8_t r[3] = { c ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID,
+                         (uint8_t)h, (uint8_t)(h >> 8) };
+        cmd_complete(ll, op, r, 3);
+        break;
+    }
+    case 0x080B: {                             /* Switch Role */
+        struct ll_conn *c = br_conn(ll, addr, 0);
+        cmd_status(ll, op, c ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID);
+        if (!c) break;
+        uint8_t peer_role = (n >= 7 && p[6]) ? 0 : 1;
+        c->role = peer_role ? 0 : 1;
+        evt_role_change(ll, c->peer_addr, c->role);
+        br_lmp(ll, c, VBT_LMP_ROLE, &peer_role, 1);
+        break;
+    }
+    case 0x0C79: ret8(ll, op, b->sc_host); break;  /* Read SC Host Support */
+    case 0x0C7A: if (n >= 1) b->sc_host = p[0];    /* Write SC Host Support */
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
     case 0x1004: {                             /* Read Local Extended Feat */
         uint8_t page = n >= 1 ? p[0] : 0;
         uint8_t r[11] = { HCI_SUCCESS, page, 1 };  /* max page 1 */
@@ -1060,6 +2125,7 @@ static void dispatch_command(struct vbt_ll *ll, const uint8_t *pkt, size_t len)
 
     switch (opcode) {
     case OP_RESET:
+        br_drop_all(ll, HCI_POWER_OFF);
         memset(ll->conns, 0, sizeof(ll->conns));
         ll->state = LL_IDLE;
         ll->adv_enabled = ll->scan_enabled = false;
@@ -1381,7 +2447,10 @@ static void dispatch_command(struct vbt_ll *ll, const uint8_t *pkt, size_t len)
             struct ll_conn *c = conn_by_handle(ll, h);
             if (c) {
                 uint8_t rb[1] = { reason };
-                send_ll_control(ll, c, LL_TERMINATE_IND, rb, 1);
+                if (c->br)
+                    br_send(ll, VBT_BR_DETACH, c->peer_addr, c->access_addr, rb, 1);
+                else
+                    send_ll_control(ll, c, LL_TERMINATE_IND, rb, 1);
                 c->active = false;
                 evt_disconn_complete(ll, h, HCI_CONN_TERM_LOCAL_HOST);
             }
@@ -1452,6 +2521,10 @@ void vbt_ll_pdu_from_medium(struct vbt_ll *ll, const struct vbt_frame_hdr *hdr,
                             const uint8_t *pdu, size_t pdu_len)
 {
     if (pdu_len < 2) return;
+    if (hdr->ll_type == VBT_LL_BR) {
+        if (ll->bredr) br_rx(ll, hdr, pdu, pdu_len);
+        return;
+    }
 
     if (hdr->ll_type == VBT_LL_ADV) {
         uint8_t type = pdu[0] & VBT_ADV_PDU_TYPE_MASK;
