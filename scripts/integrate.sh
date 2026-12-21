@@ -38,6 +38,9 @@ mkdir -p "${TARGET_DIR}"
 
 # Device source + build files live in src/ ...
 cp -v "${SRC_DIR}/vbt_virtio.c"  "${TARGET_DIR}/"
+cp -v "${SRC_DIR}/vbt_usb.c"     "${TARGET_DIR}/"
+cp -v "${SRC_DIR}/vbt_qmedium.c" "${TARGET_DIR}/"
+cp -v "${SRC_DIR}/vbt_qmedium.h" "${TARGET_DIR}/"
 cp -v "${SRC_DIR}/meson.build"   "${TARGET_DIR}/"
 cp -v "${SRC_DIR}/Kconfig"       "${TARGET_DIR}/"
 # ... the controller core and headers are shared with the userspace tools,

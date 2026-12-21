@@ -123,22 +123,54 @@ socket is 0600.
 
 ### 2a. Attach VMs (QEMU device)
 
+Two QEMU devices carry the same controller; both need a QEMU built with
+qemu-vbt (see [`src/`](src/README.md)).
+
+**`usb-vbt`, a USB Bluetooth adapter (recommended).** It reports the
+standard USB Bluetooth class (E0/01/01), so Linux binds its in-box
+`btusb` driver and Windows its in-box `bthusb.sys` ("Generic Bluetooth
+Adapter"). Nothing is installed in the guest. It needs a USB controller:
+
 ```bash
-qemu-system-x86_64 -machine q35 -m 512 \
+qemu-system-x86_64 -machine q35 -m 2048 \
   -drive file=vm.qcow2,format=qcow2 \
-  -device vbt-virtio,medium=/tmp/vbt.sock,node_id=vm-a \
+  -device qemu-xhci,id=usb \
+  -device usb-vbt,bus=usb.0,medium=/tmp/vbt.sock,node_id=vm-a \
   -nographic
 ```
 
-This uses the in-tree `virtio-bluetooth-pci` device and so needs a QEMU
-built with it (see `src/`). To attach VMs **without rebuilding QEMU**, use
-the vhost-user backend instead (next section).
+Under libvirt, pass it as JSON in `<qemu:commandline>`, e.g.
+`{"driver": "usb-vbt", "bus": "usb.0", "medium": "...", "node_id": "..."}`.
+QEMU creates plain-syntax `-device` options before libvirt's JSON ones, so
+the plain form fails with "Bus 'usb.0' not found". Options: `bdaddr=`
+(written MSB-first), `hci_log=PATH` (a btsnoop trace of every HCI packet,
+for `btmon -r` or Wireshark; QEMU's user must be able to write it, e.g.
+`/var/log/nyxus/qemu/`), and `bredr=on|off`.
 
-Inside the guest, the stock `virtio_bt` driver binds and BlueZ sees an
-`hci0` controller. If the guest kernel was built without
-`CONFIG_BT_VIRTIO` (the device appears in `lspci` but `modinfo virtio_bt`
-is empty and no `hci0` shows up), build the driver out-of-tree with the
-DKMS package in [`dkms/`](dkms/) — no full kernel rebuild needed.
+`bredr` (default on) makes the controller dual-mode, like a real dongle.
+It reports Classic (BR/EDR) features and accepts the host's Classic setup
+(class of device, name, scan mode, SSP, link policy…). Windows needs this:
+it stops initialising an LE-only radio ("A required feature (LMP) is not
+supported by the adapter"). The medium carries no Classic traffic yet, so
+inquiries find nothing and Classic connections fail with Page Timeout.
+LE works as before.
+
+**`virtio-bluetooth-pci`.** A virtio device:
+
+```bash
+qemu-system-x86_64 -machine q35 -m 512 \
+  -drive file=vm.qcow2,format=qcow2 \
+  -device virtio-bluetooth-pci,medium=/tmp/vbt.sock,node_id=vm-a \
+  -nographic
+```
+
+The guest needs the `virtio_bt` driver. Debian's kernel is built without
+`CONFIG_BT_VIRTIO` (the device appears in `lspci`, but `modinfo virtio_bt`
+is empty and no `hci0` shows up): build it out of tree with the DKMS
+package in [`dkms/`](dkms/), no kernel rebuild needed. There is no Windows
+driver. This device stays LE-only. To attach VMs **without rebuilding
+QEMU**, see the vhost-user backend (next section), which has its own
+caveat.
 
 ```bash
 # advertise a GATT service (peripheral)
@@ -330,7 +362,10 @@ fan-out once a topology is laid out.
 ## Status
 
 * **BLE-first.** BR/EDR (Classic) PDU types are reserved in the wire
-  protocol's `ll_type` namespace but not yet emitted or filtered.
+  protocol's `ll_type` namespace but not yet emitted or filtered. The
+  controller can *present* as dual-mode (`vbt_ll_set_bredr`, `usb-vbt`'s
+  default) so hosts that insist on Classic initialise it, but there is no
+  Classic traffic yet.
 * The **medium hub** and its routing/propagation logic are covered by
   `tests/harness.py`.
 * See [`src/README.md`](src/README.md) for the QEMU device's build and
@@ -344,13 +379,24 @@ fan-out once a topology is laid out.
   kernel ships without `CONFIG_BT_VIRTIO`: build the module with `dkms/`
   (or `make -C /lib/modules/$(uname -r)/build M=$PWD` on a host with the
   same kernel and copy the `.ko` in).
+* **`usb-vbt` with in-box drivers (2026-12-20, same setup):** two
+  Debian 13 guests on stock `btusb` (no added module) passed the same
+  test: discovery, GATT, LE Secure Connections numeric comparison,
+  bonding, encrypted and secure reads, with the adapter dual-mode. A
+  Windows 10 22H2 guest bound its in-box `bthusb.sys`; the adapter reports
+  OK, with LE and Classic. From Windows (`tests/e2e/win-central.ps1`) it
+  scanned, found both Linux peripherals, connected, discovered GATT and
+  read every open characteristic. Not yet verified: pairing initiated
+  from Windows, because Windows pairs only from an interactive session
+  and the test ran as SYSTEM.
 * Addresses are carried LSB-first, as on HCI and the air; text forms
   (`bdaddr=`, `--bdaddr`, `--addr`, the hub's control commands and logs)
   are written MSB-first like every Bluetooth tool shows them.
 
 ## Limitations
 
-- BLE only (no BR/EDR Classic yet).
+- BLE only on the medium (no BR/EDR Classic traffic yet; `usb-vbt` only
+  presents as dual-mode).
 - No regulatory / real-RF modelling — this is a virtual medium.
 - The hub must be running for PDUs to flow.
 - The propagation model is a coarse log-distance estimate, not a

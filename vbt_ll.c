@@ -58,7 +58,10 @@
 #define OP_LE_REMOVE_WHITE_LIST       0x2012
 #define OP_LE_CONN_UPDATE             0x2013
 #define OP_LE_SET_HOST_CHAN_CLASS     0x2014
+#define OP_LE_READ_CHANNEL_MAP        0x2015
 #define OP_LE_READ_REMOTE_FEATURES    0x2016
+#define OP_READ_TX_POWER_LEVEL        0x0C2D
+#define OP_READ_RSSI                  0x1405
 #define OP_LE_ENCRYPT                 0x2017
 #define OP_LE_RAND                    0x2018
 #define OP_LE_START_ENCRYPTION        0x2019
@@ -121,6 +124,31 @@
 #define LE_ACL_MTU                    251
 #define LE_ACL_PKTS                   8
 
+/* Classic (BR/EDR) controller settings the host writes and reads back.
+ * There is no Classic radio behind them yet: inquiries find nobody and
+ * pages time out, as in a room with no Classic devices. */
+#define BR_JOBS 4
+struct bredr_state {
+    uint8_t  local_name[248];
+    uint8_t  class_of_device[3];
+    uint8_t  scan_enable, auth_enable, pin_type, inquiry_mode;
+    uint8_t  inq_scan_type, page_scan_type, ssp_mode, afh_mode;
+    uint8_t  err_data_reporting, le_host, simul_host, num_iac;
+    uint8_t  iac_lap[3];
+    uint8_t  eir_fec, eir[240];
+    uint16_t page_timeout, conn_accept_timeout, voice_setting, link_policy;
+    uint16_t page_scan_interval, page_scan_window;
+    uint16_t inq_scan_interval, inq_scan_window;
+    bool     inquiry_active;
+    uint64_t inquiry_end_ms;
+    struct {
+        bool     active;
+        uint8_t  kind;            /* BR_JOB_CONN / BR_JOB_NAME */
+        uint8_t  addr[6];
+        uint64_t due_ms;
+    } jobs[BR_JOBS];
+};
+
 enum ll_state {
     LL_IDLE = 0,
     LL_ADVERTISING,
@@ -173,6 +201,13 @@ struct vbt_ll {
     /* Connections */
     struct ll_conn conns[VBT_LL_MAX_CONN];
     uint32_t    next_aa;
+
+    /* Last tick time, for timed completions. */
+    uint64_t    now_ms;
+
+    /* BR/EDR (dual-mode) personality; see the BR/EDR section below. */
+    bool        bredr;
+    struct bredr_state br;
 };
 
 /* ================================================================
@@ -640,6 +675,381 @@ static void handle_le_create_conn(struct vbt_ll *ll, const uint8_t *params,
     cmd_status(ll, OP_LE_CREATE_CONN, HCI_SUCCESS);
 }
 
+
+/* ================================================================
+ *  BR/EDR (dual-mode) personality
+ *
+ *  Real USB dongles are dual-mode, and Windows' stack stops initialising
+ *  a radio whose features say "LE only" (seen with bthusb.sys: it reads
+ *  the features and sends nothing more). With bredr on, the controller
+ *  reports Classic support and keeps every Classic setting the host
+ *  writes, so host init completes on Windows and BlueZ. There is no
+ *  Classic radio on the medium yet: inquiries end with no results, and
+ *  pages and name requests fail with Page Timeout after the host's page
+ *  timeout, as when no Classic device is in range. LE is unaffected.
+ * ================================================================ */
+#define BR_ACL_MTU                    1021
+
+/* LMP features page 0: what a typical modern dual-mode USB radio reports
+ * (3/5-slot, encryption, role switch, sniff, SCO/eSCO, EDR, AFH, EIR,
+ * SSP, LE, simultaneous LE+BR/EDR, extended features; no hold or park).
+ * Windows refuses a radio without the usual Classic set ("A required
+ * feature (LMP) is not supported by the adapter"). With no Classic peers
+ * on the medium none of these is ever exercised. */
+static const uint8_t BREDR_FEATURES_P0[8] = {
+    0xbf, 0xfe, 0x0f, 0xfe, 0xdb, 0xff, 0x7b, 0x87
+};
+
+#define EVT_INQUIRY_COMPLETE          0x01
+#define EVT_CONN_COMPLETE             0x03
+#define EVT_REMOTE_NAME_REQ_COMPLETE  0x07
+#define HCI_PAGE_TIMEOUT              0x04
+#define HCI_CMD_DISALLOWED            0x0C
+
+enum { BR_JOB_CONN = 1, BR_JOB_NAME = 2 };
+
+static void bredr_defaults(struct vbt_ll *ll)
+{
+    struct bredr_state *b = &ll->br;
+    memset(b, 0, sizeof(*b));
+    b->page_timeout = 0x2000;            /* 5.12 s */
+    b->conn_accept_timeout = 0x1f40;     /* 5 s */
+    b->voice_setting = 0x0060;
+    b->page_scan_interval = 0x0800;
+    b->page_scan_window = 0x0012;
+    b->inq_scan_interval = 0x1000;
+    b->inq_scan_window = 0x0012;
+    b->num_iac = 1;
+    b->iac_lap[0] = 0x33; b->iac_lap[1] = 0x8b; b->iac_lap[2] = 0x9e; /* GIAC */
+}
+
+/* Supported Commands bits (octet, bit) for everything bredr_command()
+ * answers, from the Core spec table. */
+static void bredr_supported_commands(uint8_t *c)
+{
+    c[0]  |= (1u<<0)|(1u<<1)|(1u<<4)|(1u<<7); /* Inquiry, Inquiry Cancel,
+                                    Create Connection, Create Conn Cancel */
+    c[1]  |= (1u<<0)|(1u<<1);       /* Accept / Reject Connection Request */
+    c[2]  |= (1u<<3)|(1u<<4);       /* Remote Name Request (+ Cancel) */
+    c[5]  |= (1u<<3)|(1u<<4);       /* Read/Write Default Link Policy */
+    c[6]  |= (1u<<0)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<6)|(1u<<7);
+             /* Set Event Filter, Read/Write PIN Type, Read/Write/Delete
+              * Stored Link Key */
+    c[7]  |= 0xff;   /* Write/Read Local Name, Read/Write Conn Accept
+                      * Timeout, Read/Write Page Timeout, Read/Write Scan
+                      * Enable */
+    c[8]  |= 0x3f;   /* Read/Write Page Scan Activity, Inquiry Scan
+                      * Activity, Authentication Enable */
+    c[9]  |= 0x0f;   /* Read/Write Class of Device, Voice Setting */
+    c[10] |= (1u<<5)|(1u<<6)|(1u<<7);  /* Set Controller To Host Flow
+                      * Control, Host Buffer Size, Host Num Completed Pkts */
+    c[11] |= (1u<<2)|(1u<<3)|(1u<<4);  /* Read Num Supported IAC, Read /
+                                          Write Current IAC LAP */
+    c[12] |= (1u<<4)|(1u<<5)|(1u<<6)|(1u<<7); /* Inquiry Scan Type,
+                                                 Inquiry Mode */
+    c[13] |= 0x0f;   /* Page Scan Type, AFH Channel Assessment Mode */
+    c[14] |= 1u << 6;                  /* Read Local Extended Features */
+    c[17] |= (1u<<0)|(1u<<1)|(1u<<4)|(1u<<5)|(1u<<7);
+             /* Read/Write EIR, Read/Write Simple Pairing Mode, Read
+              * Inquiry Response TX Power */
+    c[18] |= (1u<<0)|(1u<<1)|(1u<<2); /* Write Inquiry TX Power, Read /
+                                         Write Default Erroneous Data Rep */
+    c[20] |= 1u << 4;                  /* Read Encryption Key Size */
+    c[24] |= (1u<<5)|(1u<<6);          /* Read/Write LE Host Supported */
+}
+
+static void bredr_event(struct vbt_ll *ll, uint8_t code, const uint8_t *p,
+                        uint8_t n)
+{
+    uint8_t buf[3 + 255];
+    buf[0] = HCI_EVT_PKT;
+    buf[1] = code;
+    buf[2] = n;
+    memcpy(buf + 3, p, n);
+    send_hci(ll, buf, 3 + n);
+}
+
+static bool bredr_add_job(struct vbt_ll *ll, uint8_t kind, const uint8_t *addr)
+{
+    struct bredr_state *b = &ll->br;
+    for (int i = 0; i < BR_JOBS; i++) {
+        if (b->jobs[i].active) continue;
+        b->jobs[i].active = true;
+        b->jobs[i].kind = kind;
+        memcpy(b->jobs[i].addr, addr, 6);
+        /* Page timeout is in 0.625 ms slots. */
+        b->jobs[i].due_ms = ll->now_ms + (b->page_timeout * 5u) / 8u;
+        return true;
+    }
+    return false;
+}
+
+static void bredr_finish_job(struct vbt_ll *ll, int i, uint8_t status)
+{
+    struct bredr_state *b = &ll->br;
+    if (b->jobs[i].kind == BR_JOB_CONN) {
+        uint8_t e[11] = { status, 0, 0 };
+        memcpy(e + 3, b->jobs[i].addr, 6);
+        e[9] = 0x01;                  /* ACL */
+        e[10] = 0x00;
+        bredr_event(ll, EVT_CONN_COMPLETE, e, sizeof(e));
+    } else {
+        uint8_t e[1 + 6 + 248];
+        memset(e, 0, sizeof(e));
+        e[0] = status;
+        memcpy(e + 1, b->jobs[i].addr, 6);
+        bredr_event(ll, EVT_REMOTE_NAME_REQ_COMPLETE, e, sizeof(e));
+    }
+    b->jobs[i].active = false;
+}
+
+static int bredr_find_job(struct vbt_ll *ll, uint8_t kind, const uint8_t *a)
+{
+    for (int i = 0; i < BR_JOBS; i++)
+        if (ll->br.jobs[i].active && ll->br.jobs[i].kind == kind &&
+            !memcmp(ll->br.jobs[i].addr, a, 6))
+            return i;
+    return -1;
+}
+
+static void bredr_tick(struct vbt_ll *ll)
+{
+    struct bredr_state *b = &ll->br;
+    if (b->inquiry_active && ll->now_ms >= b->inquiry_end_ms) {
+        uint8_t st = HCI_SUCCESS;
+        b->inquiry_active = false;
+        bredr_event(ll, EVT_INQUIRY_COMPLETE, &st, 1);
+    }
+    for (int i = 0; i < BR_JOBS; i++)
+        if (b->jobs[i].active && ll->now_ms >= b->jobs[i].due_ms)
+            bredr_finish_job(ll, i, HCI_PAGE_TIMEOUT);
+}
+
+/* Return a 1- or 2-byte setting: [status, value...]. */
+static void ret8(struct vbt_ll *ll, uint16_t op, uint8_t v)
+{
+    uint8_t r[2] = { HCI_SUCCESS, v };
+    cmd_complete(ll, op, r, 2);
+}
+
+static void ret16(struct vbt_ll *ll, uint16_t op, uint16_t v)
+{
+    uint8_t r[3] = { HCI_SUCCESS, (uint8_t)v, (uint8_t)(v >> 8) };
+    cmd_complete(ll, op, r, 3);
+}
+
+static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+
+static void ret_ok_addr(struct vbt_ll *ll, uint16_t op, uint8_t st,
+                        const uint8_t *a)
+{
+    uint8_t r[7] = { st };
+    memcpy(r + 1, a, 6);
+    cmd_complete(ll, op, r, 7);
+}
+
+/* Handle one Classic command; false if it isn't one we know. */
+static bool bredr_command(struct vbt_ll *ll, uint16_t op, const uint8_t *p,
+                          uint8_t n)
+{
+    struct bredr_state *b = &ll->br;
+    static const uint8_t zero6[6];
+    const uint8_t *addr = n >= 6 ? p : zero6;
+
+    switch (op) {
+    /* ---- Link control ---- */
+    case 0x0401:                               /* Inquiry */
+        if (b->inquiry_active) { cmd_status(ll, op, HCI_CMD_DISALLOWED); break; }
+        cmd_status(ll, op, HCI_SUCCESS);
+        b->inquiry_active = true;
+        /* Inquiry_Length is in 1.28 s units; finish sooner when long, as
+         * there is nothing to find. */
+        b->inquiry_end_ms = ll->now_ms +
+            (n >= 4 ? (p[3] > 4 ? 4 : p[3]) : 1) * 1280u;
+        break;
+    case 0x0402:                               /* Inquiry Cancel */
+        b->inquiry_active = false;
+        cmd_complete_status(ll, op, HCI_SUCCESS);
+        break;
+    case 0x0405:                               /* Create Connection */
+        cmd_status(ll, op, bredr_add_job(ll, BR_JOB_CONN, addr)
+                   ? HCI_SUCCESS : HCI_CMD_DISALLOWED);
+        break;
+    case 0x0408: {                             /* Create Connection Cancel */
+        int i = bredr_find_job(ll, BR_JOB_CONN, addr);
+        ret_ok_addr(ll, op, i < 0 ? HCI_UNKNOWN_CONN_ID : HCI_SUCCESS, addr);
+        if (i >= 0) bredr_finish_job(ll, i, HCI_UNKNOWN_CONN_ID);
+        break;
+    }
+    case 0x0409:                               /* Accept Connection Request */
+    case 0x040A:                               /* Reject Connection Request */
+        cmd_status(ll, op, HCI_UNKNOWN_CONN_ID);
+        break;
+    case 0x0419:                               /* Remote Name Request */
+        cmd_status(ll, op, bredr_add_job(ll, BR_JOB_NAME, addr)
+                   ? HCI_SUCCESS : HCI_CMD_DISALLOWED);
+        break;
+    case 0x041A: {                             /* Remote Name Request Cancel */
+        int i = bredr_find_job(ll, BR_JOB_NAME, addr);
+        ret_ok_addr(ll, op, i < 0 ? HCI_UNKNOWN_CONN_ID : HCI_SUCCESS, addr);
+        if (i >= 0) bredr_finish_job(ll, i, 0x02);
+        break;
+    }
+    /* ---- Link policy ---- */
+    case 0x080E: ret16(ll, op, b->link_policy); break;
+    case 0x080F:
+        if (n >= 2) b->link_policy = le16(p);
+        cmd_complete_status(ll, op, HCI_SUCCESS);
+        break;
+    /* ---- Controller & baseband ---- */
+    case 0x0C05:                               /* Set Event Filter */
+    case 0x0C31:                               /* Set Ctrl To Host Flow Ctl */
+    case 0x0C33:                               /* Host Buffer Size */
+        cmd_complete_status(ll, op, HCI_SUCCESS);
+        break;
+    case 0x0C35:                               /* Host Num Completed Pkts */
+        break;                                 /* never answered */
+    case 0x0C09: ret8(ll, op, b->pin_type); break;
+    case 0x0C0A: if (n >= 1) b->pin_type = p[0];
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C0D: {                             /* Read Stored Link Key */
+        uint8_t r[5] = { HCI_SUCCESS, 0, 0, 0, 0 };
+        cmd_complete(ll, op, r, 5);            /* max 0 stored, 0 read */
+        break;
+    }
+    case 0x0C11: ret8(ll, op, 0); break;       /* Write Stored Link Key */
+    case 0x0C12: ret16(ll, op, 0); break;      /* Delete Stored Link Key */
+    case 0x0C13:                               /* Write Local Name */
+        memset(b->local_name, 0, sizeof(b->local_name));
+        memcpy(b->local_name, p, n < 248 ? n : 248);
+        cmd_complete_status(ll, op, HCI_SUCCESS);
+        break;
+    case 0x0C14: {                             /* Read Local Name */
+        uint8_t r[249];
+        r[0] = HCI_SUCCESS;
+        memcpy(r + 1, b->local_name, 248);
+        cmd_complete(ll, op, r, sizeof(r));
+        break;
+    }
+    case 0x0C15: ret16(ll, op, b->conn_accept_timeout); break;
+    case 0x0C16: if (n >= 2) b->conn_accept_timeout = le16(p);
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C17: ret16(ll, op, b->page_timeout); break;
+    case 0x0C18: if (n >= 2 && le16(p)) b->page_timeout = le16(p);
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C19: ret8(ll, op, b->scan_enable); break;
+    case 0x0C1A: if (n >= 1) b->scan_enable = p[0];
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C1B: case 0x0C1D: {                /* Read Page/Inquiry Scan Act */
+        uint16_t iv = op == 0x0C1B ? b->page_scan_interval : b->inq_scan_interval;
+        uint16_t wn = op == 0x0C1B ? b->page_scan_window : b->inq_scan_window;
+        uint8_t r[5] = { HCI_SUCCESS, (uint8_t)iv, (uint8_t)(iv >> 8),
+                         (uint8_t)wn, (uint8_t)(wn >> 8) };
+        cmd_complete(ll, op, r, 5);
+        break;
+    }
+    case 0x0C1C: if (n >= 4) { b->page_scan_interval = le16(p);
+                               b->page_scan_window = le16(p + 2); }
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C1E: if (n >= 4) { b->inq_scan_interval = le16(p);
+                               b->inq_scan_window = le16(p + 2); }
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C1F: ret8(ll, op, b->auth_enable); break;
+    case 0x0C20: if (n >= 1) b->auth_enable = p[0];
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C23: {                             /* Read Class of Device */
+        uint8_t r[4] = { HCI_SUCCESS };
+        memcpy(r + 1, b->class_of_device, 3);
+        cmd_complete(ll, op, r, 4);
+        break;
+    }
+    case 0x0C24: if (n >= 3) memcpy(b->class_of_device, p, 3);
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C25: ret16(ll, op, b->voice_setting); break;
+    case 0x0C26: if (n >= 2) b->voice_setting = le16(p);
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C38: ret8(ll, op, 1); break;       /* Read Num Supported IAC */
+    case 0x0C39: {                             /* Read Current IAC LAP */
+        uint8_t r[5] = { HCI_SUCCESS, 1 };
+        memcpy(r + 2, b->iac_lap, 3);
+        cmd_complete(ll, op, r, 5);
+        break;
+    }
+    case 0x0C3A: if (n >= 4 && p[0] >= 1) memcpy(b->iac_lap, p + 1, 3);
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C42: ret8(ll, op, b->inq_scan_type); break;
+    case 0x0C43: if (n >= 1) b->inq_scan_type = p[0];
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C44: ret8(ll, op, b->inquiry_mode); break;
+    case 0x0C45: if (n >= 1) b->inquiry_mode = p[0];
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C46: ret8(ll, op, b->page_scan_type); break;
+    case 0x0C47: if (n >= 1) b->page_scan_type = p[0];
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C48: ret8(ll, op, b->afh_mode); break;
+    case 0x0C49: if (n >= 1) b->afh_mode = p[0];
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C51: {                             /* Read EIR */
+        uint8_t r[242];
+        r[0] = HCI_SUCCESS;
+        r[1] = b->eir_fec;
+        memcpy(r + 2, b->eir, 240);
+        cmd_complete(ll, op, r, sizeof(r));
+        break;
+    }
+    case 0x0C52:                               /* Write EIR */
+        if (n >= 1) {
+            b->eir_fec = p[0];
+            memset(b->eir, 0, sizeof(b->eir));
+            memcpy(b->eir, p + 1, n - 1 < 240 ? n - 1 : 240);
+        }
+        cmd_complete_status(ll, op, HCI_SUCCESS);
+        break;
+    case 0x0C55: ret8(ll, op, b->ssp_mode); break;
+    case 0x0C56: if (n >= 1) b->ssp_mode = p[0];
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C58: ret8(ll, op, 0); break;       /* Inquiry Response TX Pwr */
+    case 0x0C59: cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C5A: ret8(ll, op, b->err_data_reporting); break;
+    case 0x0C5B: if (n >= 1) b->err_data_reporting = p[0];
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    case 0x0C6C: {                             /* Read LE Host Supported */
+        uint8_t r[3] = { HCI_SUCCESS, b->le_host, b->simul_host };
+        cmd_complete(ll, op, r, 3);
+        break;
+    }
+    case 0x0C6D: if (n >= 2) { b->le_host = p[0]; b->simul_host = p[1]; }
+        cmd_complete_status(ll, op, HCI_SUCCESS); break;
+    /* ---- Status ---- */
+    case 0x1408: {                             /* Read Encryption Key Size */
+        uint16_t h = n >= 2 ? le16(p) & 0x0fff : 0;
+        struct ll_conn *c = conn_by_handle(ll, h);
+        uint8_t r[4] = { c ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID,
+                         (uint8_t)h, (uint8_t)(h >> 8), 16 };
+        cmd_complete(ll, op, r, 4);
+        break;
+    }
+    /* ---- Informational ---- */
+    case 0x1004: {                             /* Read Local Extended Feat */
+        uint8_t page = n >= 1 ? p[0] : 0;
+        uint8_t r[11] = { HCI_SUCCESS, page, 1 };  /* max page 1 */
+        if (page == 0) {
+            memcpy(r + 3, BREDR_FEATURES_P0, 8);
+        } else if (page == 1) {                /* host features */
+            r[3] = (b->ssp_mode ? 0x01 : 0) | (b->le_host ? 0x02 : 0) |
+                   (b->simul_host ? 0x04 : 0);
+        } else {
+            r[0] = 0x12;                       /* Invalid HCI parameters */
+        }
+        cmd_complete(ll, op, r, sizeof(r));
+        break;
+    }
+    default:
+        return false;
+    }
+    return true;
+}
+
 static void dispatch_command(struct vbt_ll *ll, const uint8_t *pkt, size_t len)
 {
     if (len < 4) return;
@@ -653,6 +1063,7 @@ static void dispatch_command(struct vbt_ll *ll, const uint8_t *pkt, size_t len)
         memset(ll->conns, 0, sizeof(ll->conns));
         ll->state = LL_IDLE;
         ll->adv_enabled = ll->scan_enabled = false;
+        bredr_defaults(ll);
         cmd_complete_status(ll, opcode, HCI_SUCCESS);
         break;
 
@@ -712,10 +1123,19 @@ static void dispatch_command(struct vbt_ll *ll, const uint8_t *pkt, size_t len)
         c[27] |= (1u<<0)|(1u<<1)|(1u<<2)|(1u<<3)|(1u<<5)|(1u<<6)|(1u<<7);
                  /* LE Add/Remove Device To White List; Connection Update;
                   * Set Host Channel Classification; Read Remote Features;
-                  * Encrypt; Rand (not Read Channel Map) */
+                  * Encrypt; Rand (Read Channel Map is set below) */
         c[28] |= (1u<<0)|(1u<<1)|(1u<<2)|(1u<<3);
                  /* LE Start Encryption; LTK Request Reply; LTK Request
                   * Negative Reply; Read Supported States */
+        c[27] |= 1u << 4;                  /* LE Read Channel Map */
+        c[10] |= 1u << 2;                  /* Read Transmit Power Level */
+        c[15] |= 1u << 5;                  /* Read RSSI */
+        /* The foundational reads, answered in either mode. Hosts send them
+         * regardless, but Windows also checks they are advertised. */
+        c[14] |= (1u<<3)|(1u<<5)|(1u<<7); /* Read Local Version/Features;
+                                             Read Buffer Size */
+        c[15] |= 1u << 1;                  /* Read BD_ADDR */
+        if (ll->bredr) bredr_supported_commands(c);
         cmd_complete(ll, opcode, r, sizeof(r));
         break;
     }
@@ -724,8 +1144,10 @@ static void dispatch_command(struct vbt_ll *ll, const uint8_t *pkt, size_t len)
         uint8_t r[9] = { HCI_SUCCESS, 0, 0, 0, 0, 0, 0, 0, 0 };
         if (opcode == OP_LE_READ_LOCAL_FEATURES)
             r[1] = 0x01;                    /* LE Encryption */
+        else if (ll->bredr)
+            memcpy(r + 1, BREDR_FEATURES_P0, 8);
         else
-            r[5] = 0x60;                    /* BR/EDR: LE supported bits */
+            r[5] = 0x60;                    /* LE supported, no BR/EDR */
         cmd_complete(ll, opcode, r, sizeof(r));
         break;
     }
@@ -735,6 +1157,11 @@ static void dispatch_command(struct vbt_ll *ll, const uint8_t *pkt, size_t len)
                          0,                 /* SCO len */
                          LE_ACL_PKTS, 0,    /* ACL pkts */
                          0, 0 };            /* SCO pkts */
+        if (ll->bredr) {
+            /* Typical dual-mode dongle: 1021-byte ACL, 64-byte SCO. */
+            r[1] = BR_ACL_MTU & 0xff; r[2] = BR_ACL_MTU >> 8;
+            r[3] = 64; r[6] = 8;
+        }
         cmd_complete(ll, opcode, r, sizeof(r));
         break;
     }
@@ -853,6 +1280,25 @@ static void dispatch_command(struct vbt_ll *ll, const uint8_t *pkt, size_t len)
         break;
     }
 
+    /* Per-connection reads hosts make once a link is up. Windows sends
+     * LE Read Channel Map right after LE Connection Complete and drops the
+     * connection if it fails. The medium has no channels or path loss, so
+     * report all data channels used, a fixed RSSI and 0 dBm. */
+    case OP_LE_READ_CHANNEL_MAP:
+    case OP_READ_RSSI:
+    case OP_READ_TX_POWER_LEVEL: {
+        uint16_t h = plen >= 2 ? (uint16_t)((params[0] | params[1] << 8) & 0x0fff) : 0;
+        uint8_t r[8] = { conn_by_handle(ll, h) ? HCI_SUCCESS : HCI_UNKNOWN_CONN_ID,
+                         (uint8_t)h, (uint8_t)(h >> 8) };
+        if (opcode == OP_LE_READ_CHANNEL_MAP) {
+            r[3] = r[4] = r[5] = r[6] = 0xff; r[7] = 0x1f;   /* ch 0..36 */
+            cmd_complete(ll, opcode, r, 8);
+        } else {
+            r[3] = opcode == OP_READ_RSSI ? (uint8_t)(int8_t)-50 : 0;
+            cmd_complete(ll, opcode, r, 4);
+        }
+        break;
+    }
     case OP_LE_READ_REMOTE_FEATURES: {
         cmd_status(ll, opcode, HCI_SUCCESS);
         if (plen >= 2) {
@@ -958,6 +1404,8 @@ static void dispatch_command(struct vbt_ll *ll, const uint8_t *pkt, size_t len)
     }
 
     default:
+        if (ll->bredr && bredr_command(ll, opcode, params, plen))
+            break;
         /* Unknown / unimplemented command. */
         if ((opcode >> 10) == 0x08 || (opcode >> 10) == 0x03 ||
             (opcode >> 10) == 0x04)
@@ -979,6 +1427,7 @@ struct vbt_ll *vbt_ll_new(const struct vbt_ll_ops *ops, const uint8_t bdaddr[6])
     memcpy(ll->public_addr, bdaddr, 6);
     ll->num_hci_cmd = 1;
     ll->adv_interval_ms = ADV_INTERVAL_MS_DEFAULT;
+    bredr_defaults(ll);
     /* Seed the PRNG from the address so Access Addresses differ per node. */
     ll->next_aa = 0x811c9dc5u;
     for (int i = 0; i < 6; i++) ll->next_aa = ll->next_aa * 33u + bdaddr[i];
@@ -1121,8 +1570,12 @@ void vbt_ll_pdu_from_medium(struct vbt_ll *ll, const struct vbt_frame_hdr *hdr,
     }
 }
 
+void vbt_ll_set_bredr(struct vbt_ll *ll, bool on) { ll->bredr = on; }
+
 void vbt_ll_tick(struct vbt_ll *ll, uint64_t now_ms)
 {
+    ll->now_ms = now_ms;
+    if (ll->bredr) bredr_tick(ll);
     if (ll->adv_enabled) {
         if (ll->last_adv_ms == 0 ||
             now_ms - ll->last_adv_ms >= ll->adv_interval_ms) {

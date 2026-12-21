@@ -1,8 +1,21 @@
-# Virtual BLE controller (virtio-bluetooth) device emulation
+# Virtual BLE controller (vbt) device emulation
 #
 # SPDX-License-Identifier: GPL-2.0-or-later
 
+config VBT_CORE
+    bool
+
+# virtio-bluetooth-pci: needs the guest's virtio_bt driver.
 config VBT_VIRTIO
     bool
     default y
     depends on VIRTIO_PCI
+    select VBT_CORE
+
+# usb-vbt: a class E0/01/01 USB adapter for the guest's stock btusb /
+# bthusb.sys drivers.
+config VBT_USB
+    bool
+    default y
+    depends on USB
+    select VBT_CORE

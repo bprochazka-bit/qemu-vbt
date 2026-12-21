@@ -60,7 +60,15 @@ dev = dbus.Interface(bus.get_object("org.bluez", p), "org.bluez.Device1")
 dev.Connect(timeout=30); step("connected")
 wait(lambda: props.Get("org.bluez.Device1", "ServicesResolved"), 30)
 step("services resolved")
-if CAP != "nopair": dev.Pair(timeout=30)
+if CAP != "nopair":
+    # Pair asynchronously: bluetoothd asks this process's own agent to
+    # confirm the passkey while Pair() is outstanding, and a blocking call
+    # would leave the agent unable to answer until the call timed out.
+    pair_done = []
+    dev.Pair(timeout=30, reply_handler=lambda: pair_done.append("ok"),
+             error_handler=lambda e: pair_done.append(f"error {e}"))
+    wait(lambda: pair_done, 35)
+    step(f"pair: {pair_done[0] if pair_done else 'no reply'}")
 wait(lambda: props.Get("org.bluez.Device1", "Paired"), 15)
 d = props.GetAll("org.bluez.Device1")
 step(f"paired={bool(d['Paired'])} bonded={bool(d.get('Bonded'))}")

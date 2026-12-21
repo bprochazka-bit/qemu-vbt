@@ -1,17 +1,23 @@
-# QEMU virtio-bluetooth device (`virtio-bluetooth-pci`)
+# QEMU devices (`usb-vbt`, `virtio-bluetooth-pci`)
 
-This directory holds the QEMU device model that gives a guest a virtual
-BLE controller attached to the [`vbt-medium`](../README.md) hub. The
-guest binds it with the stock in-tree `virtio_bt` driver and BlueZ sees a
-normal `hci0`.
+This directory holds the QEMU device models that give a guest a virtual
+Bluetooth controller attached to the [`vbt-medium`](../README.md) hub:
+
+* `usb-vbt` is a USB Bluetooth adapter (class E0/01/01, dual-mode by
+  default). Linux binds the in-box `btusb` driver and Windows the in-box
+  `bthusb.sys`, so nothing is installed in the guest.
+* `virtio-bluetooth-pci` is a virtio device for the `virtio_bt` driver
+  (not built by Debian's kernel; none exists for Windows). LE-only.
 
 ## Files
 
 | File | Role |
 |---|---|
-| `vbt_virtio.c` | The `virtio-bluetooth` device + `virtio-bluetooth-pci` binding: virtqueue transport, medium socket bridge, timers |
-| `meson.build` | Compiled at `hw/bluetooth/meson.build` (builds `vbt_virtio.c` + `vbt_ll.c`) |
-| `Kconfig` | `CONFIG_VBT_VIRTIO` |
+| `vbt_usb.c` | `usb-vbt`: USB HCI transport (control EP for commands, interrupt IN for events, bulk for ACL, isochronous SCO interface accepted but unused), optional btsnoop trace (`hci_log=`) |
+| `vbt_virtio.c` | The `virtio-bluetooth` device + `virtio-bluetooth-pci` binding: virtqueue transport |
+| `vbt_qmedium.c/.h` | Shared by both: hub socket, hello, framing, reconnect, core tick, btsnoop writer |
+| `meson.build` | Compiled at `hw/bluetooth/meson.build` |
+| `Kconfig` | `CONFIG_VBT_USB`, `CONFIG_VBT_VIRTIO` (both select `CONFIG_VBT_CORE`) |
 
 The controller brains — the HCI command engine and Link-Layer state
 machine — are **not** here: they are the repo's [`vbt_ll.c`](../vbt_ll.c)
@@ -103,11 +109,17 @@ Inside the guests, use BlueZ normally (`bluetoothctl advertise on`,
   adjust to that release. It is written against the QEMU 9.x/10.x virtio
   device conventions.
 
-## Why virtio-bluetooth (and not USB/UART)
+## Why a USB adapter as well as virtio
 
-`virtio_bt` is the modern, in-tree Linux transport and needs no guest-side
-custom driver — the guest just needs `CONFIG_BT_VIRTIO=y` (or the
-`virtio_bt` module). Emulating a USB `btusb` dongle or an H4 UART would
-work too but is heavier for the same result. The medium and wire protocol
-are transport-independent, so a USB/UART front-end could be added later
-without touching `vbt_ll` or `vbt-medium`.
+`virtio_bt` is the lighter transport, but guests have to carry its
+driver: Debian's kernel leaves `CONFIG_BT_VIRTIO` off, and Windows has no
+driver at all. A USB adapter with the standard Bluetooth class is what
+every OS already drives, so `usb-vbt` reaches stock Linux and Windows
+guests with nothing installed. The medium and wire protocol are
+transport-independent, so both front ends share `vbt_ll`, `vbt_qmedium`
+and `vbt-medium` unchanged.
+
+QEMU had a USB Bluetooth dongle once (`usb-bt-dongle`, removed with the
+rest of its Bluetooth emulation in 5.0). `usb-vbt` follows its descriptor
+layout but uses QEMU's own vendor ID (46f4:0b10) instead of CSR's
+0a12:0001, whose real-chip quirks Linux applies (fake-CSR detection).

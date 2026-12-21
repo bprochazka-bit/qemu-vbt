@@ -126,9 +126,113 @@ static void test_addr_text(void)
           "derived address reads 02:be:..");
 }
 
+/* Return params of the Command Complete for opcode (num, op lo, op hi,
+ * status, ...), or NULL. */
+static const uint8_t *find_cc(struct core *c, uint16_t opcode, uint8_t *plen)
+{
+    size_t i = 0;
+    while (i + 3 <= c->evt_len && c->evt[i] == 0x04) {
+        uint8_t len = c->evt[i + 2];
+        const uint8_t *q = c->evt + i + 3;
+        if (c->evt[i + 1] == 0x0E && len >= 3 &&
+            (q[1] | q[2] << 8) == opcode) {
+            if (plen) *plen = len;
+            return q;
+        }
+        i += 3 + len;
+    }
+    return NULL;
+}
+
+static void test_bredr(void)
+{
+    printf("[0] dual-mode (BR/EDR) personality\n");
+    struct core D = { .name = "dual" };
+    struct vbt_ll_ops ops = { on_hci, on_pdu, &D };
+    uint8_t a[6] = { 1, 2, 3, 4, 5, 6 };
+    uint8_t pl;
+    const uint8_t *r;
+    D.ll = vbt_ll_new(&ops, a);
+    D.peer = &D;
+
+    cmd(&D, 0x1003, NULL, 0);
+    r = find_cc(&D, 0x1003, &pl);
+    check(r && r[3] == 0 && r[8] == 0x60,
+          "default is LE-only (features byte 4 = LE, no BR/EDR)");
+
+    vbt_ll_set_bredr(D.ll, true);
+    clear_evts(&D);
+    cmd(&D, 0x0C03, NULL, 0);
+    cmd(&D, 0x1003, NULL, 0);
+    r = find_cc(&D, 0x1003, &pl);
+    check(r && (r[8] & 0x60) == 0x40 && (r[4] & 0xa4) == 0xa4 && (r[11] & 0x80),
+          "dual-mode features: BR/EDR + LE, encryption, role switch, sniff, ext features");
+    cmd(&D, 0x1002, NULL, 0);
+    r = find_cc(&D, 0x1002, &pl);
+    check(r && pl == 3 + 65 && (r[4 + 7] == 0xff) && (r[4 + 14] & 0xe8) == 0xe8
+          && (r[4 + 24] & 0x60) == 0x60,
+          "supported commands list the Classic setup commands");
+    cmd(&D, 0x1005, NULL, 0);
+    r = find_cc(&D, 0x1005, &pl);
+    check(r && (r[4] | r[5] << 8) == 1021 && r[6] == 64,
+          "Read Buffer Size reports a Classic ACL/SCO buffer");
+
+    uint8_t cod[3] = { 0x0c, 0x01, 0x1c }, name[248] = "nxtest-win";
+    cmd(&D, 0x0C24, cod, 3);
+    cmd(&D, 0x0C13, name, 248);
+    uint8_t one = 1;
+    cmd(&D, 0x0C56, &one, 1);
+    clear_evts(&D);
+    cmd(&D, 0x0C23, NULL, 0);
+    cmd(&D, 0x0C14, NULL, 0);
+    cmd(&D, 0x1004, &one, 1);
+    r = find_cc(&D, 0x0C23, &pl);
+    check(r && r[3] == 0 && !memcmp(r + 4, cod, 3), "class of device round-trips");
+    r = find_cc(&D, 0x0C14, &pl);
+    check(r && pl == 3 + 249 && !strcmp((const char *)r + 4, "nxtest-win"),
+          "local name round-trips");
+    r = find_cc(&D, 0x1004, &pl);
+    check(r && r[4] == 1 && r[5] == 1 && (r[6] & 0x01),
+          "extended features page 1 reflects the host's SSP setting");
+    cmd(&D, 0x0C0D, (const uint8_t[]){ 0,0,0,0,0,0, 1 }, 7);
+    r = find_cc(&D, 0x0C0D, &pl);
+    check(r && pl == 3 + 5 && r[3] == 0, "Read Stored Link Key gives a full reply");
+
+    clear_evts(&D);
+    cmd(&D, 0x0C35, (const uint8_t[]){ 1, 0x40, 0, 1, 0 }, 5);
+    check(D.evt_len == 0, "Host Number Of Completed Packets gets no reply");
+
+    vbt_ll_tick(D.ll, 1000);
+    clear_evts(&D);
+    cmd(&D, 0x0401, (const uint8_t[]){ 0x33, 0x8b, 0x9e, 0x08, 0 }, 5);
+    check(find_evt(&D, 0x0F, -1, &pl) != NULL, "Inquiry -> Command Status");
+    vbt_ll_tick(D.ll, 1000 + 5000);
+    check(!find_evt(&D, 0x01, -1, &pl), "inquiry still running at 5 s");
+    vbt_ll_tick(D.ll, 1000 + 5200);
+    r = find_evt(&D, 0x01, -1, &pl);
+    check(r && r[0] == 0, "inquiry completes (no devices) within ~5 s");
+
+    clear_evts(&D);
+    uint8_t cc[13] = { 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x18, 0xcc };
+    cmd(&D, 0x0405, cc, 13);
+    vbt_ll_tick(D.ll, 6200 + 4800);   /* paged at 6200; 5.12 s timeout */
+    check(!find_evt(&D, 0x03, -1, &pl), "page still pending before the timeout");
+    vbt_ll_tick(D.ll, 6200 + 5200);
+    r = find_evt(&D, 0x03, -1, &pl);
+    check(r && pl == 11 && r[0] == 0x04 && !memcmp(r + 3, cc, 6),
+          "Create Connection ends in Page Timeout for the paged address");
+    clear_evts(&D);
+    cmd(&D, 0x2015, (const uint8_t[]){ 0x40, 0x00 }, 2);
+    r = find_cc(&D, 0x2015, &pl);
+    check(r && pl == 3 + 8 && r[3] == 0x02,
+          "LE Read Channel Map answers (unknown handle -> 0x02, full length)");
+    vbt_ll_free(D.ll);
+}
+
 int main(void)
 {
     test_addr_text();
+    test_bredr();
 
     uint8_t addr_p[6] = { 0xAA, 0, 0, 0, 0, 0x01 };
     uint8_t addr_c[6] = { 0xAA, 0, 0, 0, 0, 0x02 };
@@ -197,6 +301,12 @@ int main(void)
     if (ccp) hp = (uint16_t)(ccp[2] | (ccp[3] << 8));
     check(ccc && ccc[4] == 0x00, "central role = central");
     check(ccp && ccp[4] == 0x01, "peripheral role = peripheral");
+    clear_evts(&C);
+    uint8_t hcb[2] = { (uint8_t)hc, (uint8_t)(hc >> 8) };
+    cmd(&C, 0x2015, hcb, 2);
+    r = find_cc(&C, 0x2015, &pl);
+    check(r && r[3] == 0x00 && r[4] == hcb[0] && r[6] == 0xff && r[10] == 0x1f,
+          "LE Read Channel Map on a live link: all 37 data channels");
 
     printf("[4] ACL data both directions\n");
     clear_evts(&P); clear_evts(&C);

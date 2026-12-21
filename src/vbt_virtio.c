@@ -37,10 +37,7 @@
 
 #include "vbt_ll.h"
 #include "vbt.h"
-
-#include <sys/socket.h>
-#include <sys/un.h>
-#include <arpa/inet.h>
+#include "vbt_qmedium.h"
 
 /* virtio device id for Bluetooth (see linux/virtio_ids.h). */
 #ifndef VIRTIO_ID_BLUETOOTH
@@ -57,8 +54,6 @@ struct virtio_bt_config {
     uint16_t msft_opcode;
 };
 
-#define MEDIUM_RECONNECT_MS  2000
-#define TICK_MS              5
 #define PENDING_MAX          256      /* HCI packets buffered toward guest */
 
 /* -------------------------------------------------------------------
@@ -78,29 +73,19 @@ struct VirtIOBT {
     VirtQueue   *tx_vq;      /* guest -> controller (HCI cmd / ACL out) */
     VirtQueue   *rx_vq;      /* controller -> guest (HCI evt / ACL in)  */
 
-    /* Configuration properties. */
-    char        *medium_path;
-    char        *node_id;
+    /* Configuration properties (medium path and node id live in m). */
     char        *bdaddr_str;
     uint8_t      bdaddr[6];
 
-    /* Controller core. */
+    /* Controller core and its hub connection. */
     struct vbt_ll *ll;
-
-    /* Medium socket. */
-    int          medium_fd;
-    bool         medium_connected;
-    uint8_t      medium_rxbuf[VBT_RXBUF_SIZE];
-    uint32_t     medium_rxbuf_used;
+    VbtQMedium   m;
 
     /* HCI packets waiting for a free guest RX buffer. */
     struct pending_pkt pending[PENDING_MAX];
     uint32_t     pend_head, pend_tail;
 
-    QEMUTimer   *tick_timer;
-    QEMUTimer   *reconnect_timer;
-
-    uint64_t     hci_from_guest, hci_to_guest, pdu_tx, pdu_rx;
+    uint64_t     hci_from_guest, hci_to_guest;
 };
 
 /* -------------------------------------------------------------------
@@ -150,29 +135,7 @@ static void cb_hci_to_host(void *ctx, const uint8_t *pkt, size_t len)
 static void cb_pdu_to_medium(void *ctx, const struct vbt_frame_hdr *hdr,
                              const uint8_t *pdu, size_t pdu_len)
 {
-    VirtIOBT *s = ctx;
-    if (!s->medium_connected || s->medium_fd < 0) return;
-
-    uint8_t wire[4 + VBT_MAX_MSG_SIZE];
-    uint32_t msg = (uint32_t)VBT_HDR_SIZE + (uint32_t)pdu_len;
-    uint32_t net = htonl(msg);
-    memcpy(wire, &net, 4);
-    memcpy(wire + 4, hdr, VBT_HDR_SIZE);
-    memcpy(wire + 4 + VBT_HDR_SIZE, pdu, pdu_len);
-
-    uint32_t total = 4 + msg, off = 0;
-    while (off < total) {
-        ssize_t n = write(s->medium_fd, wire + off, total - off);
-        if (n > 0) { off += (uint32_t)n; continue; }
-        if (n < 0 && (errno == EINTR || errno == EAGAIN)) continue;
-        qemu_log_mask(LOG_GUEST_ERROR, "virtio-bt: medium write failed\n");
-        qemu_set_fd_handler(s->medium_fd, NULL, NULL, NULL);
-        close(s->medium_fd);
-        s->medium_fd = -1;
-        s->medium_connected = false;
-        return;
-    }
-    s->pdu_tx++;
+    vbt_qmedium_send(&((VirtIOBT *)ctx)->m, hdr, pdu, pdu_len);
 }
 
 /* -------------------------------------------------------------------
@@ -205,122 +168,9 @@ static void virtio_bt_handle_rx(VirtIODevice *vdev, VirtQueue *vq)
     virtio_bt_flush_pending(s);
 }
 
-/* -------------------------------------------------------------------
- *  Medium socket I/O
- * ------------------------------------------------------------------- */
-static void virtio_bt_schedule_reconnect(VirtIOBT *s);
-
-static void virtio_bt_medium_read(void *opaque)
+static void virtio_bt_after_tick(void *opaque)
 {
-    VirtIOBT *s = opaque;
-    if (s->medium_fd < 0) return;
-
-    uint32_t used = s->medium_rxbuf_used;
-    if (used >= VBT_RXBUF_SIZE) { s->medium_rxbuf_used = used = 0; }
-    ssize_t n = read(s->medium_fd, s->medium_rxbuf + used, VBT_RXBUF_SIZE - used);
-    if (n <= 0) {
-        if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
-        qemu_set_fd_handler(s->medium_fd, NULL, NULL, NULL);
-        close(s->medium_fd);
-        s->medium_fd = -1;
-        s->medium_connected = false;
-        s->medium_rxbuf_used = 0;
-        virtio_bt_schedule_reconnect(s);
-        return;
-    }
-    s->medium_rxbuf_used = used + (uint32_t)n;
-
-    while (s->medium_rxbuf_used >= 4) {
-        uint32_t net, msg;
-        memcpy(&net, s->medium_rxbuf, 4);
-        msg = ntohl(net);
-        if (msg > VBT_MAX_MSG_SIZE) { s->medium_rxbuf_used = 0; break; }
-        if (s->medium_rxbuf_used < 4 + msg) break;
-
-        if (msg >= VBT_HDR_SIZE) {
-            struct vbt_frame_hdr hdr;
-            memcpy(&hdr, s->medium_rxbuf + 4, VBT_HDR_SIZE);
-            if (hdr.magic == VBT_MAGIC) {
-                uint32_t pdu_len = msg - (uint32_t)VBT_HDR_SIZE;
-                if (pdu_len == hdr.pdu_len) {
-                    vbt_ll_pdu_from_medium(s->ll, &hdr,
-                                           s->medium_rxbuf + 4 + VBT_HDR_SIZE,
-                                           pdu_len);
-                    s->pdu_rx++;
-                }
-            }
-        }
-        uint32_t consumed = 4 + msg;
-        s->medium_rxbuf_used -= consumed;
-        if (s->medium_rxbuf_used)
-            memmove(s->medium_rxbuf, s->medium_rxbuf + consumed,
-                    s->medium_rxbuf_used);
-    }
-}
-
-static bool virtio_bt_try_connect(VirtIOBT *s)
-{
-    if (!s->medium_path || s->medium_path[0] == '\0') return false;
-    if (s->medium_connected) return true;
-
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0) return false;
-    struct sockaddr_un sun;
-    memset(&sun, 0, sizeof(sun));
-    sun.sun_family = AF_UNIX;
-    snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", s->medium_path);
-    if (connect(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0) {
-        close(fd);
-        return false;
-    }
-    s->medium_fd = fd;
-    s->medium_connected = true;
-    s->medium_rxbuf_used = 0;
-    qemu_set_fd_handler(fd, virtio_bt_medium_read, NULL, s);
-
-    /* Hello: [len][VBT_HELLO_MAGIC][node_id\0] */
-    const char *nid = (s->node_id && s->node_id[0]) ? s->node_id : "vbt-vm";
-    size_t idlen = strlen(nid) + 1;
-    uint8_t hb[4 + 4 + 64];
-    if (idlen > 64) idlen = 64;
-    uint32_t payload = 4 + (uint32_t)idlen;
-    uint32_t net = htonl(payload);
-    uint32_t magic = VBT_HELLO_MAGIC;
-    memcpy(hb, &net, 4);
-    memcpy(hb + 4, &magic, 4);
-    memcpy(hb + 8, nid, idlen);
-    hb[8 + idlen - 1] = '\0';
-    if (write(fd, hb, 4 + payload) < 0) { /* best effort */ }
-
-    timer_del(s->reconnect_timer);
-    qemu_log_mask(LOG_GUEST_ERROR,
-                  "virtio-bt: connected to medium %s (node_id=%s)\n",
-                  s->medium_path, nid);
-    return true;
-}
-
-static void virtio_bt_reconnect_cb(void *opaque)
-{
-    VirtIOBT *s = opaque;
-    if (s->medium_connected) return;
-    if (!virtio_bt_try_connect(s))
-        timer_mod(s->reconnect_timer,
-                  qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + MEDIUM_RECONNECT_MS);
-}
-
-static void virtio_bt_schedule_reconnect(VirtIOBT *s)
-{
-    timer_mod(s->reconnect_timer,
-              qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + MEDIUM_RECONNECT_MS);
-}
-
-static void virtio_bt_tick_cb(void *opaque)
-{
-    VirtIOBT *s = opaque;
-    vbt_ll_tick(s->ll, qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL));
-    virtio_bt_flush_pending(s);
-    timer_mod(s->tick_timer,
-              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + TICK_MS);
+    virtio_bt_flush_pending(opaque);
 }
 
 /* -------------------------------------------------------------------
@@ -364,18 +214,6 @@ static void virtio_bt_reset(VirtIODevice *vdev)
     s->pend_head = s->pend_tail = 0;
 }
 
-static void virtio_bt_parse_bdaddr(VirtIOBT *s)
-{
-    /* bdaddr= is written most-significant byte first; the controller core
-     * wants wire (LSB-first) order. */
-    if (vbt_addr_parse(s->bdaddr_str, s->bdaddr)) {
-        return;
-    }
-    /* Derive a stable locally-administered address from node_id. */
-    vbt_addr_derive((s->node_id && s->node_id[0]) ? s->node_id : "vbt-vm",
-                    s->bdaddr);
-}
-
 static void virtio_bt_device_realize(DeviceState *dev, Error **errp)
 {
     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
@@ -386,34 +224,24 @@ static void virtio_bt_device_realize(DeviceState *dev, Error **errp)
     s->tx_vq = virtio_add_queue(vdev, 128, virtio_bt_handle_tx);
     s->rx_vq = virtio_add_queue(vdev, 128, virtio_bt_handle_rx);
 
-    virtio_bt_parse_bdaddr(s);
+    vbt_qmedium_bdaddr(s->bdaddr_str, s->m.node_id, s->bdaddr);
 
-    static const struct vbt_ll_ops ops = { cb_hci_to_host, cb_pdu_to_medium,
-                                           NULL };
-    struct vbt_ll_ops o = ops;
-    o.ctx = s;
+    /* The core's two callbacks take different contexts (the device for
+     * HCI, the hub connection for PDUs), so it gets a small trampoline. */
+    struct vbt_ll_ops o = { cb_hci_to_host, cb_pdu_to_medium, s };
     s->ll = vbt_ll_new(&o, s->bdaddr);
     if (!s->ll) {
         error_setg(errp, "virtio-bt: failed to create controller core");
         return;
     }
 
-    s->medium_fd = -1;
-    s->medium_connected = false;
     s->pend_head = s->pend_tail = 0;
 
-    s->tick_timer = timer_new_ms(QEMU_CLOCK_VIRTUAL, virtio_bt_tick_cb, s);
-    s->reconnect_timer = timer_new_ms(QEMU_CLOCK_REALTIME,
-                                      virtio_bt_reconnect_cb, s);
-    timer_mod(s->tick_timer,
-              qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL) + TICK_MS);
-
-    if (!virtio_bt_try_connect(s)) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "virtio-bt: medium %s not available, retrying\n",
-                      s->medium_path ? s->medium_path : "(none)");
-        virtio_bt_schedule_reconnect(s);
-    }
+    s->m.log_prefix = "virtio-bt";
+    s->m.ll = s->ll;
+    s->m.after_tick = virtio_bt_after_tick;
+    s->m.opaque = s;
+    vbt_qmedium_start(&s->m);
 
     char astr[24];
     vbt_addr_format(astr, sizeof(astr), s->bdaddr);
@@ -425,16 +253,7 @@ static void virtio_bt_device_unrealize(DeviceState *dev)
     VirtIODevice *vdev = VIRTIO_DEVICE(dev);
     VirtIOBT *s = VIRTIO_BT(dev);
 
-    if (s->tick_timer) { timer_del(s->tick_timer); timer_free(s->tick_timer); }
-    if (s->reconnect_timer) {
-        timer_del(s->reconnect_timer);
-        timer_free(s->reconnect_timer);
-    }
-    if (s->medium_fd >= 0) {
-        qemu_set_fd_handler(s->medium_fd, NULL, NULL, NULL);
-        close(s->medium_fd);
-        s->medium_fd = -1;
-    }
+    vbt_qmedium_stop(&s->m);
     if (s->ll) { vbt_ll_free(s->ll); s->ll = NULL; }
 
     virtio_delete_queue(s->tx_vq);
@@ -525,27 +344,27 @@ static char *virtio_bt_pci_get_medium(Object *obj, Error **errp)
 {
     (void)errp;
     VirtIOBTPCI *d = VIRTIO_BT_PCI(obj);
-    return g_strdup(d->vdev.medium_path ? d->vdev.medium_path : "");
+    return g_strdup(d->vdev.m.path ? d->vdev.m.path : "");
 }
 static void virtio_bt_pci_set_medium(Object *obj, const char *v, Error **errp)
 {
     (void)errp;
     VirtIOBTPCI *d = VIRTIO_BT_PCI(obj);
-    g_free(d->vdev.medium_path);
-    d->vdev.medium_path = g_strdup(v);
+    g_free(d->vdev.m.path);
+    d->vdev.m.path = g_strdup(v);
 }
 static char *virtio_bt_pci_get_node_id(Object *obj, Error **errp)
 {
     (void)errp;
     VirtIOBTPCI *d = VIRTIO_BT_PCI(obj);
-    return g_strdup(d->vdev.node_id ? d->vdev.node_id : "");
+    return g_strdup(d->vdev.m.node_id ? d->vdev.m.node_id : "");
 }
 static void virtio_bt_pci_set_node_id(Object *obj, const char *v, Error **errp)
 {
     (void)errp;
     VirtIOBTPCI *d = VIRTIO_BT_PCI(obj);
-    g_free(d->vdev.node_id);
-    d->vdev.node_id = g_strdup(v);
+    g_free(d->vdev.m.node_id);
+    d->vdev.m.node_id = g_strdup(v);
 }
 static char *virtio_bt_pci_get_bdaddr(Object *obj, Error **errp)
 {
